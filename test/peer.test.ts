@@ -6,15 +6,19 @@ import { createResponse, createRequest, createNotification } from "../src/jsonrp
 import {
   Method,
   ErrorCode,
+  AckStatus,
   type FlowStartParams,
   type FlowProgressParams,
   type SessionCreateParams,
+  type SessionCreateResult,
   type SessionResumeParams,
   type SessionAuthenticateParams,
   type MessagePollParams,
   type CapabilityUpdateParams,
   type CapabilityListParams,
 } from "../src/types.js";
+import { EventReasonCode } from "../src/evidence.js";
+import { responderAuthPayload } from "../src/challenge.js";
 
 // ---------------------------------------------------------------------------
 // Mock transport — in-memory, synchronous
@@ -335,6 +339,82 @@ describe("Peer", () => {
     await new Promise((r) => setTimeout(r, 10));
 
     expect(handler.onMessageAck).toHaveBeenCalled();
+  });
+
+  it("dispatches session.create with the 4.4.5 nonce and returns the responder auth", async () => {
+    const transport = new MockTransport();
+    const handler: Handler = {
+      onSessionCreate: vi.fn(async (p: SessionCreateParams) => {
+        // The initiator's nonce reached the responder (Core 4.4.5).
+        expect(p.nonce).toBe("n-123");
+        const result: SessionCreateResult = {
+          wmp: { version: "0.1", session_id: "ses-1", timestamp: "2026-04-29T10:15:30Z" },
+          capabilities: {},
+          security: { mode: "tls" },
+        };
+        // The responder signs the nonce as the 4.4.3 object: the nonce as
+        // challenge, its own identifier as sender, the result's
+        // wmp.timestamp as timestamp. The signature here is the payload
+        // itself — the initiator's check below is the same either way.
+        const payload = responderAuthPayload(p.nonce!, "x509:san:dns:relay.example.com", result);
+        result.auth = {
+          type: "x5c",
+          challenge: p.nonce,
+          signature: JSON.stringify(payload),
+          x5c: ["MIIB..."],
+        };
+        return result;
+      }),
+    };
+    new Peer(transport, { handler });
+
+    transport.receive(
+      createRequest(Method.SessionCreate, {
+        wmp: { version: "0.1" },
+        security: { mode: "tls" },
+        nonce: "n-123",
+      }) as Message,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(handler.onSessionCreate).toHaveBeenCalled();
+    const resp = transport.sent[0] as { result: SessionCreateResult };
+    expect(resp.result.auth?.challenge).toBe("n-123");
+    // The initiator verifies: rebuild the signed object from the result and
+    // compare it with what the responder signed.
+    const rebuilt = responderAuthPayload("n-123", "x509:san:dns:relay.example.com", resp.result);
+    expect(JSON.parse(resp.result.auth!.signature)).toEqual(rebuilt);
+  });
+
+  it("dispatches message.ack with a rejected status and the 5.3 reason", async () => {
+    const transport = new MockTransport();
+    const handler: Handler = {
+      onMessageAck: vi.fn(),
+    };
+    new Peer(transport, { handler });
+
+    transport.receive(
+      createNotification(Method.MessageAck, {
+        wmp: { version: "0.1" },
+        message_ids: ["m1"],
+        status: AckStatus.Rejected,
+        reason: {
+          code: EventReasonCode.DecryptionFailed,
+          text: "Recipient could not decrypt the message",
+        },
+      }) as Message,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(handler.onMessageAck).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: "rejected",
+        reason: {
+          code: "decryption_failed",
+          text: "Recipient could not decrypt the message",
+        },
+      }),
+    );
   });
 
   it("dispatches message.poll request to handler", async () => {
