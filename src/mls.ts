@@ -6,7 +6,8 @@
  * to an MLSProvider implementation backed by an MLS library.
  */
 
-import type { Metadata } from "./types.js";
+import type { Metadata, ResolveResult } from "./types.js";
+import { VERSION, ResolveType } from "./types.js";
 
 // ---------------------------------------------------------------------------
 // Method constants
@@ -126,6 +127,33 @@ export interface KeyPackage {
 
 export interface KeyPackagesResponse {
   key_packages: KeyPackage[];
+}
+
+/**
+ * Build the wmp.resolve result for the `mls_key_packages` resolution type
+ * (MLS §2.3): a participant MAY publish KeyPackages in-band, through the
+ * generic metadata resolution mechanism (Core §5.8), with the
+ * participant's identifier as the `uri`. The metadata carries the same
+ * `key_packages` array as the well-known endpoint. Resolution is
+ * session-scoped and single-use: the caller MUST pass a fresh,
+ * previously-unpublished package per request — MLS KeyPackages are
+ * single-use (RFC 9420 §5.3), and a package consumed by one group
+ * creation or add MUST NOT be handed out again.
+ */
+export function keyPackagesResolveResult(
+  sessionId: string,
+  uri: string,
+  keyPackages: KeyPackage[],
+): ResolveResult {
+  if (!keyPackages.length) {
+    throw new Error(`no key packages to resolve for "${uri}"`);
+  }
+  return {
+    wmp: { version: VERSION, session_id: sessionId },
+    type: ResolveType.MLSKeyPackages,
+    uri,
+    metadata: { key_packages: keyPackages },
+  };
 }
 
 // ---------------------------------------------------------------------------

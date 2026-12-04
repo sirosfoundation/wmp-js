@@ -1,4 +1,9 @@
 import { describe, it, expect } from "vitest";
+import { Peer } from "../src/peer.js";
+import type { Profile, ResolveHandler } from "../src/profile.js";
+import { createRequest } from "../src/jsonrpc.js";
+import type { Message } from "../src/jsonrpc.js";
+import { MockTransport } from "./mock-transport.js";
 import {
   MLSMethod,
   CipherSuiteX25519AES128GCM,
@@ -6,6 +11,7 @@ import {
   CredentialType,
   MLSProfile,
   mlsMethods,
+  keyPackagesResolveResult,
 } from "../src/mls.js";
 import type {
   GroupCreateParams,
@@ -20,8 +26,9 @@ import type {
   GroupRemoveResult,
   MessageFetchResult,
   MLSHandler,
+  KeyPackage,
 } from "../src/mls.js";
-import { ErrorCode } from "../src/types.js";
+import { ErrorCode, ResolveType } from "../src/types.js";
 
 describe("MLS method constants", () => {
   it("defines all 6 MLS methods", () => {
@@ -197,5 +204,85 @@ describe("EncryptedEnvelope", () => {
     expect(decoded.wmp.encrypted).toBe(true);
     expect(decoded.wmp.epoch).toBe(3);
     expect(decoded.ciphertext).toBe("Y2lwaGVydGV4dC1kYXRh");
+  });
+});
+
+function testKeyPackage(id: string): KeyPackage {
+  return {
+    id,
+    cipher_suite: CipherSuiteX25519AES128GCM,
+    key_package: "a2V5LXBhY2thZ2U",
+    expires: "2026-12-31T00:00:00Z",
+  };
+}
+
+describe("mls_key_packages session resolve (MLS 2.3)", () => {
+  it("registers the resolution type name", () => {
+    expect(ResolveType.MLSKeyPackages).toBe("mls_key_packages");
+  });
+
+  it("builds a result whose metadata is the well-known key_packages shape", () => {
+    const result = keyPackagesResolveResult(
+      "ses-a1b2c3d4",
+      "ebcore:iso6523:0007:5567164818",
+      [testKeyPackage("kp-1")],
+    );
+
+    expect(result.type).toBe("mls_key_packages");
+    expect(result.uri).toBe("ebcore:iso6523:0007:5567164818");
+    expect(result.wmp.session_id).toBe("ses-a1b2c3d4");
+    expect(result.metadata).toEqual({
+      key_packages: [testKeyPackage("kp-1")],
+    });
+  });
+
+  it("refuses to resolve without a key package — packages are single-use", () => {
+    expect(() =>
+      keyPackagesResolveResult("ses-1", "did:key:z6Mk", []),
+    ).toThrow(/no key packages/);
+  });
+
+  it("resolves in-band on the session through a registered profile", async () => {
+    let minted = 0;
+    // A participant publishing KeyPackages in-band: one fresh package per
+    // request (RFC 9420 5.3 single-use).
+    const profile: Profile & ResolveHandler = {
+      name: () => "mls-key-packages",
+      capabilities: () => [],
+      init: () => {},
+      resolveTypes: () => [ResolveType.MLSKeyPackages],
+      handleResolve: async (params) => {
+        minted++;
+        return keyPackagesResolveResult(
+          params.wmp.session_id ?? "",
+          params.uri,
+          [testKeyPackage(`fresh-${minted}`)],
+        );
+      },
+    };
+
+    const transport = new MockTransport();
+    const peer = new Peer(transport);
+    peer.use(profile);
+
+    const resolve = async (): Promise<KeyPackage> => {
+      transport.receive(
+        createRequest("wmp.resolve", {
+          wmp: { version: "0.1", session_id: "ses-a1b2c3d4" },
+          type: "mls_key_packages",
+          uri: "ebcore:iso6523:0007:5567164818",
+        }) as unknown as Message,
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      const resp = transport.sent.at(-1) as {
+        result: { type: string; metadata: { key_packages: KeyPackage[] } };
+      };
+      expect(resp.result.type).toBe("mls_key_packages");
+      return resp.result.metadata.key_packages[0];
+    };
+
+    const first = await resolve();
+    const second = await resolve();
+    expect(first.id).not.toBe(second.id);
   });
 });
