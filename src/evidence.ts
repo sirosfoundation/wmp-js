@@ -58,6 +58,8 @@ export const EventReasonCode = {
   SystemError: "system_error",
   DelegationInvalid: "delegation_invalid",
   PlaintextHashMismatch: "plaintext_hash_mismatch",
+  /** Evidence §4.2.1 (delivery_failed): the recipient could not decrypt the message. */
+  DecryptionFailed: "decryption_failed",
 } as const;
 
 // ---------------------------------------------------------------------------

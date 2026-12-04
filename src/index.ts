@@ -109,6 +109,7 @@ export {
   CredentialType,
   MLSProfile,
   mlsMethods,
+  keyPackagesResolveResult,
   NoopMLSHandler,
   NoopMLSProvider,
 } from "./mls.js";
@@ -137,6 +138,10 @@ export type {
 // Version negotiation and errors
 export { SUPPORTED_VERSIONS, parseVersion, negotiateVersion, versionRejection } from "./version.js";
 export { unsupportedError } from "./errors.js";
+
+// Challenge-response signature payloads (Core §4.4.3, §4.4.5)
+export { challengeSignaturePayload, responderAuthPayload } from "./challenge.js";
+export type { ChallengeSignatureObject } from "./challenge.js";
 
 // Completion-result rules (OpenID4x profile 3.1.4, 3.3)
 export {

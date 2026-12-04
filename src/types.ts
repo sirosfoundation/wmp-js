@@ -141,6 +141,8 @@ export const ErrorCode = {
   PlaintextHashMismatch: -31019,
   /** Core §3.8: the issuer of an OID4VCI offer is not registered to issue the credential configurations it offers (OpenID4x §3.1.6). */
   IssuerNotEntitled: -31020,
+  /** Core §3.8: the MLS group named by `group_id` is unknown to the relay, or the sender is not a member of it. */
+  GroupNotFound: -31022,
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -177,6 +179,8 @@ export interface SessionCreateParams {
   ttl?: number;
   auth?: AuthObject;
   invitation_nonce?: string;
+  /** Core §4.4.5: the optional mutual-authentication nonce the responder signs in its `auth` in the result. */
+  nonce?: string;
 }
 
 export interface SessionCreateResult {
@@ -185,6 +189,8 @@ export interface SessionCreateResult {
   security: SecurityMode;
   challenge?: string;
   resumption_token?: string;
+  /** Core §4.4.5: the responder's own auth object for mutual authentication. */
+  auth?: AuthObject;
 }
 
 export interface SessionResumeParams {
@@ -249,6 +255,8 @@ export interface MessageAckParams {
   wmp: Metadata;
   message_ids: string[];
   status: string;
+  /** Core §5.3: on a failed or rejected ack, an object with the fields of `event_reason` (Evidence §4.2.1). */
+  reason?: import("./evidence.js").EvidenceEventReason;
 }
 
 export interface MessagePollParams {
@@ -274,6 +282,7 @@ export const AckStatus = {
   Read: "read",
   Processed: "processed",
   Failed: "failed",
+  Rejected: "rejected",
 } as const;
 
 export const ConsignmentMode = {
@@ -417,6 +426,8 @@ export const ResolveType = {
   Trust: "trust",
   Endpoint: "endpoint",
   OpenIDFederation: "openid_federation",
+  /** MLS §2.3: the in-band KeyPackage publication mechanism — the participant id is the `uri`. */
+  MLSKeyPackages: "mls_key_packages",
 } as const;
 
 // ---------------------------------------------------------------------------
