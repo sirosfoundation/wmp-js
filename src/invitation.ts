@@ -5,6 +5,8 @@
 
 import type { Capabilities } from "./types.js";
 import { extractDomain } from "./discovery.js";
+import { ContentSignatureError, verifyContentSignature } from "./signature.js";
+import type { RequestProofAlgorithm } from "./proof.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -42,7 +44,10 @@ export interface Invitation {
   capabilities?: Capabilities;
   /** ISO 8601 expiry timestamp. */
   expires_at: string;
-  /** Detached JWS signature over the invitation payload. */
+  /**
+   * The §2.3 signature: a detached unencoded JWS (`<header>..<signature>`)
+   * over the JCS form of the invitation minus this member.
+   */
   signature: string;
 }
 
@@ -203,35 +208,60 @@ export function isInvitationExpired(inv: Invitation): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Signature verification
+// Signature verification (wmp-invitation §2.3)
 // ---------------------------------------------------------------------------
 
 /**
- * Verify the detached JWS signature of an invitation.
+ * Options for {@link verifyInvitation}: the two key-resolution paths §2.3
+ * names. A `kid` signature resolves through `resolveKey`; an `x5c`
+ * signature (the §2.3 rule for `x509:san:*` senders) through
+ * `verifyChain`. A signature that names its key only by `kid` is refused
+ * when `resolveKey` is not set, and one with an `x5c` chain is refused
+ * when `verifyChain` is not.
+ */
+export interface VerifyInvitationOptions {
+  /**
+   * Returns the public key of a §2.3 kid
+   * (`<sender-identifier>#<key-fragment>`). A kid naming another sender
+   * never reaches the resolver: §2.3 requires the kid to name the
+   * invitation's own sender, and the mismatch refuses as unresolvable.
+   */
+  resolveKey?: (kid: string) => CryptoKey | undefined | Promise<CryptoKey | undefined>;
+  /**
+   * Validates an `x5c` chain (DER, leaf first) against the trust
+   * anchors and throws when it does not hold.
+   */
+  verifyChain?: (chain: Uint8Array[]) => void | Promise<void>;
+  /** Accepted algorithms. Default: ES256, ES384, ES512, EdDSA. */
+  algorithms?: RequestProofAlgorithm[];
+}
+
+/**
+ * Verify an invitation's signature and expiry (wmp-invitation §2.3).
  *
- * The verifier receives the canonical signing payload (as a Uint8Array) and
- * the detached signature string. It must return true iff the signature is
- * valid for the sender's public key.
+ * The signature is a detached unencoded JWS — RFC 7797 (`b64: false`,
+ * `crit: ["b64"]`) in the RFC 7515 compact serialization's empty
+ * payload segment (`<header>..<signature>`) — over the
+ * JCS-canonicalized (RFC 8785) form of the invitation minus
+ * `signature`, its `kid` the `<sender-identifier>#<key-fragment>`
+ * form resolvable to the inviter's public key. The verifier enforces
+ * each of those: an attached JWS, a payload in another member order, a
+ * `kid` naming another sender, and a signature that does not verify
+ * are each refused.
  *
  * IMPORTANT: parseInvitationURI / parseInvitationJSON do NOT verify the
  * signature. Callers must call verifyInvitation before trusting an invitation.
- */
-export type InvitationVerifier = (
-  payload: Uint8Array,
-  signature: string,
-) => boolean | Promise<boolean>;
-
-/**
- * Verify an invitation's signature and expiry.
  *
  * @param inv The parsed invitation.
- * @param verifier Callback that verifies the detached JWS signature.
+ * @param opts The key-resolution paths for the §2.3 kid and `x5c` forms.
  * @returns The invitation if valid.
- * @throws Error if the invitation is expired or the signature is invalid.
+ * @throws Error when the invitation is expired or missing its signature;
+ * ContentSignatureError when the signature is not the §2.3 wire form or
+ * does not verify.
  */
 export async function verifyInvitation(
   inv: Invitation,
-  verifier: InvitationVerifier,
+  opts: VerifyInvitationOptions = {},
 ): Promise<Invitation> {
   if (isInvitationExpired(inv)) {
     throw new Error("invitation expired");
@@ -240,13 +270,30 @@ export async function verifyInvitation(
     throw new Error("invitation missing signature");
   }
 
-  const payload = new TextEncoder().encode(
-    JSON.stringify(invitationSigningPayload(inv)),
-  );
-  const valid = await verifier(payload, inv.signature);
-  if (!valid) {
-    throw new Error("invitation signature verification failed");
-  }
+  // §2.3: the kid names the invitation's own sender —
+  // `<sender-identifier>#<key-fragment>`. A kid for another sender is
+  // not resolvable to the inviter's key and refuses here; the throw
+  // surfaces as verifyContentSignature's "kid does not resolve".
+  const resolveKey = opts.resolveKey
+    ? async (kid: string) => {
+        const separator = inv.sender + "#";
+        if (!kid.startsWith(separator) || kid.lastIndexOf("#") === kid.length - 1) {
+          throw new ContentSignatureError(
+            `the kid does not name the invitation's sender (wmp-invitation §2.3): ${kid}`,
+          );
+        }
+        return opts.resolveKey!(kid);
+      }
+    : undefined;
+
+  // The §2.3 verification: detached unencoded JWS over the JCS form of
+  // the payload — verifyContentSignature canonicalizes (RFC 8785) and
+  // enforces the wire form (empty payload segment, b64/crit, algorithm).
+  await verifyContentSignature(inv.signature, invitationSigningPayload(inv), {
+    resolveKey,
+    verifyChain: opts.verifyChain,
+    algorithms: opts.algorithms,
+  });
   return inv;
 }
 

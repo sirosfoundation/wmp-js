@@ -8,7 +8,13 @@ import { Peer } from "../src/peer.js";
 import { WebSocketTransport } from "../src/transport.js";
 import { StdioTransport } from "../src/native.js";
 import { NoopMLSProvider } from "../src/mls.js";
-import { createInvitation, verifyInvitation } from "../src/invitation.js";
+import {
+  createInvitation,
+  invitationSigningPayload,
+  verifyInvitation,
+} from "../src/invitation.js";
+import { canonicalize, signContent } from "../src/signature.js";
+import { toBase64Url, webCryptoProofSigner } from "../src/proof.js";
 import { extractDomain } from "../src/discovery.js";
 import { OpenID4xProfile } from "../src/openid4x.js";
 import { join } from "node:path";
@@ -284,10 +290,21 @@ describe("NoopMLSProvider", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Invitation verification
+// Invitation verification (wmp-invitation §2.3)
 // ---------------------------------------------------------------------------
 
 describe("verifyInvitation", () => {
+  const encoder = new TextEncoder();
+
+  /** An ES256 key pair, the §2.3 example's algorithm family. */
+  async function es256(): Promise<CryptoKeyPair> {
+    return (await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+  }
+
   it("rejects expired invitations", async () => {
     const inv = createInvitation({
       provider: "https://example.com",
@@ -295,9 +312,7 @@ describe("verifyInvitation", () => {
       ttl: -1,
     });
     inv.signature = "sig";
-    await expect(
-      verifyInvitation(inv, async () => true),
-    ).rejects.toThrow("invitation expired");
+    await expect(verifyInvitation(inv, {})).rejects.toThrow("invitation expired");
   });
 
   it("rejects missing signatures", async () => {
@@ -305,30 +320,106 @@ describe("verifyInvitation", () => {
       provider: "https://example.com",
       sender: "did:web:example.com",
     });
-    await expect(
-      verifyInvitation(inv, async () => true),
-    ).rejects.toThrow("invitation missing signature");
+    await expect(verifyInvitation(inv, {})).rejects.toThrow(
+      "invitation missing signature",
+    );
   });
 
-  it("rejects invalid signatures", async () => {
+  it("verifies the §2.3 form: a detached JWS over the JCS form, resolvable kid", async () => {
     const inv = createInvitation({
       provider: "https://example.com",
       sender: "did:web:example.com",
+      relay: "wss://example.com/wmp",
+      label: "Example Wallet",
     });
-    inv.signature = "sig";
-    await expect(
-      verifyInvitation(inv, async () => false),
-    ).rejects.toThrow("signature verification failed");
-  });
-
-  it("accepts valid signatures", async () => {
-    const inv = createInvitation({
-      provider: "https://example.com",
-      sender: "did:web:example.com",
+    const keys = await es256();
+    // §2.3: sign the JCS payload under the <sender>#<fragment> kid.
+    inv.signature = await signContent(invitationSigningPayload(inv), {
+      signer: webCryptoProofSigner(keys.privateKey),
+      kid: `${inv.sender}#key-1`,
     });
-    inv.signature = "sig";
-    const result = await verifyInvitation(inv, async () => true);
+    const result = await verifyInvitation(inv, {
+      resolveKey: () => keys.publicKey,
+    });
     expect(result.nonce).toBe(inv.nonce);
+  });
+
+  it("refuses a signature over the wire member order (the pre-§2.3 form)", async () => {
+    const inv = createInvitation({
+      provider: "https://example.com",
+      sender: "did:web:example.com",
+      relay: "wss://example.com/wmp",
+      label: "Example Wallet",
+    });
+    const keys = await es256();
+    // The old verifier's bytes: JSON.stringify of the payload in the
+    // object's own member order — not the RFC 8785 order §2.3 step 2
+    // names. A detached JWS over them must not verify.
+    const header = { alg: "ES256", kid: `${inv.sender}#key-1`, b64: false, crit: ["b64"] };
+    const protectedHeader = toBase64Url(encoder.encode(JSON.stringify(header)));
+    const wireOrder = JSON.stringify(invitationSigningPayload(inv));
+    expect(wireOrder).not.toBe(canonicalize(invitationSigningPayload(inv)));
+    const input = encoder.encode(`${protectedHeader}.${wireOrder}`);
+    const raw = new Uint8Array(
+      await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, keys.privateKey, input),
+    );
+    inv.signature = `${protectedHeader}..${toBase64Url(raw)}`;
+    await expect(
+      verifyInvitation(inv, { resolveKey: () => keys.publicKey }),
+    ).rejects.toThrow("signature");
+  });
+
+  it("refuses a kid that names another sender", async () => {
+    const inv = createInvitation({
+      provider: "https://example.com",
+      sender: "did:web:example.com",
+    });
+    const keys = await es256();
+    inv.signature = await signContent(invitationSigningPayload(inv), {
+      signer: webCryptoProofSigner(keys.privateKey),
+      kid: "did:web:other.example.com#key-1",
+    });
+    await expect(
+      verifyInvitation(inv, { resolveKey: () => keys.publicKey }),
+    ).rejects.toThrow("kid does not resolve");
+  });
+
+  it("refuses an attached JWS: §2.3's payload segment must be empty", async () => {
+    const inv = createInvitation({
+      provider: "https://example.com",
+      sender: "did:web:example.com",
+    });
+    const keys = await es256();
+    // The engine's pre-§2.3 form: an attached JWS (the payload rides the
+    // middle segment, base64url).
+    const header = { alg: "ES256", kid: `${inv.sender}#key-1` };
+    const protectedHeader = toBase64Url(encoder.encode(JSON.stringify(header)));
+    const payloadSegment = toBase64Url(
+      encoder.encode(JSON.stringify(invitationSigningPayload(inv))),
+    );
+    const input = encoder.encode(`${protectedHeader}.${payloadSegment}`);
+    const raw = new Uint8Array(
+      await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, keys.privateKey, input),
+    );
+    inv.signature = `${protectedHeader}.${payloadSegment}.${toBase64Url(raw)}`;
+    await expect(
+      verifyInvitation(inv, { resolveKey: () => keys.publicKey }),
+    ).rejects.toThrow("not a detached compact JWS");
+  });
+
+  it("refuses a kid signature when no resolver is configured", async () => {
+    const inv = createInvitation({
+      provider: "https://example.com",
+      sender: "did:web:example.com",
+    });
+    const keys = await es256();
+    inv.signature = await signContent(invitationSigningPayload(inv), {
+      signer: webCryptoProofSigner(keys.privateKey),
+      kid: `${inv.sender}#key-1`,
+    });
+    await expect(verifyInvitation(inv, {})).rejects.toThrow(
+      "kid signatures are not accepted",
+    );
   });
 });
 

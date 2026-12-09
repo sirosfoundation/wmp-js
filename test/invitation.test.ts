@@ -12,6 +12,8 @@ import {
   MemoryInvitationStore,
   validateInvitationNonce,
 } from "../src/invitation.js";
+import { canonicalize } from "../src/signature.js";
+import type { Invitation } from "../src/invitation.js";
 
 describe("generateNonce", () => {
   it("produces unique nonces with inv- prefix", () => {
@@ -144,6 +146,38 @@ describe("invitationSigningPayload", () => {
     expect(payload).not.toHaveProperty("signature");
     expect(payload.nonce).toBe(inv.nonce);
     expect(payload.provider).toBe(inv.provider);
+  });
+
+  it("canonicalizes the §2.2 example to the RFC 8785 member order (§2.3 step 2)", () => {
+    // The §2.2 example invitation, the input object §2.3 signs. The
+    // expected bytes are its JCS form: members sorted by UTF-16 code
+    // units at every depth (RFC 8785 §3.2.3) — `capabilities` first,
+    // `flows` before `messaging` inside it.
+    const inv: Invitation = {
+      provider: "x509:san:dns:wallet.example.com",
+      sender: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+      nonce: "inv-7f3a9b2c4e5d6f1a",
+      relay: "wss://wallet.example.com/wmp",
+      purpose: "session",
+      label: "Alice's Wallet",
+      capabilities: {
+        messaging: { max_size: 65536 },
+        flows: { max_concurrent: 5 },
+      },
+      expires_at: "2026-05-29T14:30:00Z",
+      signature:
+        "eyJhbGciOiJFZERTQSIsImtpZCI6ImRpZDprZXk6ejZNa2hhWGdCWkR2b3REa0w1MjU3ZmFpenRpR2lDMlF0S0xHcGJubkVHdGEyZG9LI3o2TWtoYVhnQlpEdm90RGtMNTI1N2ZhaXp0aUdpQzJRdEtMR3Bibm5FR3RhMmRvSyJ9..SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+    };
+    expect(canonicalize(invitationSigningPayload(inv))).toBe(
+      '{"capabilities":{"flows":{"max_concurrent":5},"messaging":{"max_size":65536}},' +
+        '"expires_at":"2026-05-29T14:30:00Z",' +
+        '"label":"Alice\'s Wallet",' +
+        '"nonce":"inv-7f3a9b2c4e5d6f1a",' +
+        '"provider":"x509:san:dns:wallet.example.com",' +
+        '"purpose":"session",' +
+        '"relay":"wss://wallet.example.com/wmp",' +
+        '"sender":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}',
+    );
   });
 });
 
