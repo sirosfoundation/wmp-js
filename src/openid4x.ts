@@ -411,11 +411,6 @@ export function transactionDataHashesAlgs(td: Pick<TransactionData, "transaction
   return [];
 }
 
-/** One element of `credentials_to_include`: the credential query the user consented to answer, and nothing else. */
-export interface CredentialToInclude {
-  credential_query_id: string;
-}
-
 /** `credential_response_encryption` of a generate_proof request (profile 3.1.5.1). */
 export interface CredentialResponseEncryption {
   alg: string;
@@ -426,8 +421,15 @@ export interface CredentialResponseEncryption {
 /**
  * Params of a `sign` flow.start the wallet answers (Core Section 6, profile
  * Sections 3.1.5, 3.2.5 and 7). Mirrors go-wmp openid4x.SignSubFlowParams
- * (v0.11.0) member for member; members a peer sends that are not listed here
- * are kept by {@link parseSignSubFlowParams}, never dropped.
+ * member for member; members a peer sends that are not listed here are kept
+ * by {@link parseSignSubFlowParams}, never dropped.
+ *
+ * A `sign_presentation` carries no selection of its own (profile 3.2.5 after
+ * spec #102): the `credentials_to_include` and `selection_handle` of earlier
+ * drafts are gone. The wallet answers from the `select_credentials` record it
+ * keyed on the oid4vp flow the params name in `parent_flow_id` — a wallet
+ * with no recorded consenting action for that flow fails the sub-flow with a
+ * `wmp.flow.error`, not a rejection.
  */
 export interface SignSubFlowParams {
   /** generate_proof, sign_presentation, decrypt_credential_response, sign_client_auth, ... */
@@ -458,10 +460,6 @@ export interface SignSubFlowParams {
   response_mode?: string;
   /** The request's transaction data, in the verifier's order. */
   transaction_data?: TransactionData[];
-  /** The credential queries the user consented to answer; nothing but the query id of each. */
-  credentials_to_include?: CredentialToInclude[];
-  /** The handle of the select_credentials action, handed back unchanged. */
-  selection_handle?: string;
   /** Renewal: sign with the existing key identified by this kid. */
   reissuance_kid?: string;
   // sign_client_auth
@@ -501,12 +499,15 @@ export interface ConsentAction {
   selections?: CredentialSelection[];
 }
 
-/** One consented credential query and the opaque per-flow handle. Both members, nothing else. */
+/**
+ * One consented credential query, and nothing else: the verifier's own
+ * `query_id` (profile 3.2.3.1 after spec #102). The wallet keys its record of
+ * the selection on the oid4vp flow id, so a selection carries no handle of
+ * its own.
+ */
 export interface CredentialSelection {
   /** The `id` of a credential query of the verifier's request. */
   query_id: string;
-  /** 22+ base64url characters, the same in every element: the match result's handle, or one the wallet chose. */
-  selection_handle: string;
 }
 
 // ---------------------------------------------------------------------------

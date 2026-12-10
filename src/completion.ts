@@ -259,18 +259,18 @@ function validateResponseJWE(m: Obj): void {
 // match flow result (Section 3.3)
 // ---------------------------------------------------------------------------
 
-const MATCH_MEMBERS = new Set(["satisfiable", "satisfiable_query_ids", "selection_handle", "code"]);
+const MATCH_MEMBERS = new Set(["satisfiable", "satisfiable_query_ids", "code"]);
 const MATCH_CODES = new Set(["no_match", "insufficient", "error"]);
-// 22 or more base64url characters, no padding, canonical length (4n, 4n+2, 4n+3).
-const MATCH_HANDLE = /^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{2,3})?$/;
 
 /**
  * Checks the `result` of a wmp.flow.complete for a flow of type match
- * (Section 3.3.2). The result is a closed set: nothing but satisfiable,
- * satisfiable_query_ids, selection_handle and code may be present, so no claim,
+ * (Section 3.3.2). The result is a closed set of three members: nothing but
+ * satisfiable, satisfiable_query_ids and code may be present, so no claim,
  * disclosure, credential, identifier or free text can ride along (Section
- * 3.3.3). The caller selects this check by the flow type it recorded for the
- * flow_id, never by members of the result.
+ * 3.3.3). The `selection_handle` of earlier drafts is refused as a member
+ * outside the set, whatever form it arrives in (spec #102). The caller
+ * selects this check by the flow type it recorded for the flow_id, never by
+ * members of the result.
  *
  * @param queryIds the `id` values of the verifier's DCQL query when known; every
  *   satisfiable_query_ids element must then be one of them.
@@ -282,10 +282,6 @@ export function validateMatchResult(result: unknown, queryIds?: readonly string[
   }
   validateMatchSatisfiable(result);
   validateMatchIds(result, queryIds);
-  if (has(result, "selection_handle")) {
-    const h = result.selection_handle;
-    if (typeof h !== "string" || h.length < 22 || !MATCH_HANDLE.test(h)) fail("selection_handle is not a base64url string of at least 22 characters");
-  }
 }
 
 function validateMatchSatisfiable(result: Obj): void {

@@ -141,6 +141,8 @@ export const ErrorCode = {
   PlaintextHashMismatch: -31019,
   /** Core §3.8: the issuer of an OID4VCI offer is not registered to issue the credential configurations it offers (OpenID4x §3.1.6). */
   IssuerNotEntitled: -31020,
+  /** Core §3.8: reserved, not assigned — an implementation MUST NOT use it for another meaning. */
+  Reserved: -31021,
   /** Core §3.8: the MLS group named by `group_id` is unknown to the relay, or the sender is not a member of it. */
   GroupNotFound: -31022,
 } as const;

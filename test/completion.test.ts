@@ -139,11 +139,19 @@ describe("validateCompletionResult", () => {
 });
 
 describe("validateMatchResult", () => {
-  it("accepts the four members", () => {
-    expect(() => validateMatchResult({ satisfiable: true, satisfiable_query_ids: ["pid"], selection_handle: HANDLE }, ["pid"])).not.toThrow();
+  it("accepts the three members", () => {
+    expect(() => validateMatchResult({ satisfiable: true, satisfiable_query_ids: ["pid"] }, ["pid"])).not.toThrow();
     expect(() => validateMatchResult({ satisfiable: false, code: "insufficient" })).not.toThrow();
     expect(() => validateMatchResult({ satisfiable: true })).not.toThrow();
-    expect(() => validateMatchResult({ satisfiable: true, selection_handle: "A".repeat(22) })).not.toThrow();
+  });
+
+  it("refuses the selection_handle spec #102 removed, in every form it was ever sent in", () => {
+    // A closed set of three members (profile 3.3.2): the handle of earlier
+    // drafts is an unknown member now, well-formed or not.
+    expect(() => validateMatchResult({ satisfiable: true, selection_handle: HANDLE })).toThrow(CompletionResultError);
+    expect(() => validateMatchResult({ satisfiable: true, selection_handle: "A".repeat(22) })).toThrow(CompletionResultError);
+    expect(() => validateMatchResult({ satisfiable: true, selection_handle: 5 })).toThrow(CompletionResultError);
+    expect(() => validateMatchResult({ satisfiable: true, selection_handle: null })).toThrow(CompletionResultError);
   });
 
   it("refuses everything else", () => {
@@ -160,20 +168,10 @@ describe("validateMatchResult", () => {
       ["ids not array", { satisfiable: true, satisfiable_query_ids: "pid" }],
       ["ids repeated", { satisfiable: true, satisfiable_query_ids: ["pid", "pid"] }],
       ["id not in query", { satisfiable: true, satisfiable_query_ids: ["other"] }, ["pid"]],
-      ["short handle", { satisfiable: true, selection_handle: "abc" }],
-      ["padded handle", { satisfiable: true, selection_handle: HANDLE + "==" }],
-      ["handle bad alphabet", { satisfiable: true, selection_handle: "Zm9yLXRoZS13YWxsZXQ+b25seQ" }],
-      ["handle impossible length", { satisfiable: true, selection_handle: "A".repeat(25) }],
-      ["handle trailing newline", { satisfiable: true, selection_handle: "A".repeat(24) + "\n" }],
-      ["handle not string", { satisfiable: true, selection_handle: 5 }],
     ];
     for (const [name, r, q] of bad) {
       expect(() => validateMatchResult(r, q), name).toThrow(CompletionResultError);
     }
-  });
-
-  it("does not accept a handle ending in a newline although $ would (regression for a non-anchored regexp)", () => {
-    expect(() => validateMatchResult({ satisfiable: true, selection_handle: "A".repeat(22) + "\n" })).toThrow();
   });
 });
 
