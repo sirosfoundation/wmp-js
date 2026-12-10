@@ -17,6 +17,7 @@ import {
   type PrivateKeyPackage,
 } from "ts-mls";
 import { sendQerds, QerdsError, type SendQerdsOptions } from "../src/qerds.js";
+import { keyPackageRef } from "../src/mls.js";
 import { canonicalize, contentObject, verifyContentSignature } from "../src/signature.js";
 import { requestProofFromHeader, verifyRequestProof, webCryptoProofSigner } from "../src/proof.js";
 import { WMPError } from "../src/jsonrpc.js";
@@ -40,6 +41,8 @@ interface Recipient {
   pub: KeyPackage;
   priv: PrivateKeyPackage;
   wire: string;
+  /** The KeyPackageRef of the published package (MLS 2.3). */
+  ref: string;
 }
 
 async function recipient(id: string, suite: number): Promise<Recipient> {
@@ -51,8 +54,11 @@ async function recipient(id: string, suite: number): Promise<Recipient> {
     [],
     impl,
   );
-  const wire = b64url(encodeMlsMessage({ version: "mls10", wireformat: "mls_key_package", keyPackage: kp.publicPackage } as MLSMessage));
-  return { suite, impl, pub: kp.publicPackage, priv: kp.privatePackage, wire };
+  const wireBytes = encodeMlsMessage({ version: "mls10", wireformat: "mls_key_package", keyPackage: kp.publicPackage } as MLSMessage);
+  // The published id is the KeyPackageRef computed from the package (MLS
+  // 2.3): a conformant single-use store never invents one.
+  const ref = keyPackageRef(wireBytes);
+  return { suite, impl, pub: kp.publicPackage, priv: kp.privatePackage, wire: b64url(wireBytes), ref };
 }
 
 interface Call {
@@ -108,12 +114,13 @@ class FakeErds {
         const { type, uri } = body.params;
         if (this.resolveAnswer[type]) return this.resolveAnswer[type](uri);
         if (type === "participant") return { type, uri, resolved: true, qerds_capable: true };
-        // A fresh id per resolve, as a single-use KeyPackage store answers.
-        const n = ++this.resolveCount;
         return {
           type,
           uri,
-          key_packages: (this.recipients[uri] ?? []).map((r) => ({ id: `kp-${n}`, cipher_suite: r.suite, key_package: r.wire })),
+          // Each package's id is its computed KeyPackageRef (MLS 2.3): the
+          // sender re-computes and refuses a list whose ids do not name its
+          // packages, so a conformant store publishes the real ones.
+          key_packages: (this.recipients[uri] ?? []).map((r) => ({ id: r.ref, cipher_suite: r.suite, key_package: r.wire })),
         };
       }
       default:
@@ -360,7 +367,9 @@ describe("sendQerds", () => {
     erds.resolveAnswer.mls_key_packages = (uri) => ({
       type: "mls_key_packages",
       uri,
-      metadata: { key_packages: [{ cipher_suite: kp.suite, key_package: kp.wire }] },
+      // The entry carries its computed KeyPackageRef (MLS 2.3): a list whose
+      // id does not name its package is refused by the sender.
+      metadata: { key_packages: [{ id: kp.ref, cipher_suite: kp.suite, key_package: kp.wire }] },
     });
     expect((await sendQerds(opts)).group.cipherSuite).toBe(2);
   });
@@ -479,5 +488,36 @@ describe("sendQerds", () => {
     expect(result.confirmed).toBe(false);
     expect(result.evidence).toEqual([]);
     expect(result.message.id).toBeTruthy();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The recipient of a published KeyPackage list must not trust id: it
+// recomputes each KeyPackageRef from key_package and treats an entry whose
+// id differs as invalid (WMP MLS 2.3, spec #63). The QERDS sender refuses a
+// lying list at the resolve step, before any group is built on it.
+// ---------------------------------------------------------------------------
+
+describe("sendQerds refuses a lying KeyPackage list (MLS 2.3, spec #63)", () => {
+  it("an id that is not the package's KeyPackageRef is refused", async () => {
+    const { erds, opts } = await setup();
+    const kp = erds.recipients[BOB][0];
+    erds.resolveAnswer.mls_key_packages = () => ({
+      type: "mls_key_packages",
+      uri: BOB,
+      key_packages: [{ id: "not-the-ref", cipher_suite: kp.suite, key_package: kp.wire }],
+    });
+    await expect(sendQerds(opts)).rejects.toThrow(/KeyPackageRef/);
+  });
+
+  it("an entry with no id is refused too — an absent id differs from the ref", async () => {
+    const { erds, opts } = await setup();
+    const kp = erds.recipients[BOB][0];
+    erds.resolveAnswer.mls_key_packages = () => ({
+      type: "mls_key_packages",
+      uri: BOB,
+      key_packages: [{ cipher_suite: kp.suite, key_package: kp.wire }],
+    });
+    await expect(sendQerds(opts)).rejects.toThrow(/KeyPackageRef/);
   });
 });

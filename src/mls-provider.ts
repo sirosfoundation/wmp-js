@@ -38,6 +38,7 @@ import type { MLSProvider, KeyPackage } from "./mls.js";
 import {
   CipherSuiteX25519AES128GCM,
   CipherSuiteP256AES128GCM,
+  keyPackageRef,
 } from "./mls.js";
 
 // ---------------------------------------------------------------------------
@@ -147,7 +148,10 @@ export class TsMlsProvider implements MLSProvider {
       keyPackage: kp.publicPackage,
     } as MLSMessage);
 
-    const id = `kp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    // The published id is the KeyPackageRef computed from the package (MLS
+    // §2.3): base64url without padding, the value a Welcome names the
+    // package by — never an invented handle.
+    const id = keyPackageRef(encoded);
 
     this.keyPackages.set(id, {
       pub: kp.publicPackage,

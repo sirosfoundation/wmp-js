@@ -261,7 +261,7 @@ describe("Peer refuses non-conforming completions", () => {
   const complete = (result: unknown) => ({
     jsonrpc: "2.0" as const,
     method: "wmp.flow.complete",
-    params: { wmp: { version: "0.1" }, flow_id: "f1", result },
+    params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: "f1", result },
   });
   const settle = () => new Promise((r) => setTimeout(r, 10));
 
@@ -308,7 +308,7 @@ describe("Peer: match flows and validator ordering", () => {
   const complete = (flowId: string, result?: unknown) => ({
     jsonrpc: "2.0" as const,
     method: "wmp.flow.complete",
-    params: { wmp: { version: "0.1" }, flow_id: flowId, ...(result === undefined ? {} : { result }) },
+    params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flowId, ...(result === undefined ? {} : { result }) },
   });
   const query = { credentials: [{ id: "pid" }, { id: "mdl" }] };
 
@@ -354,7 +354,7 @@ describe("Peer: match flows and validator ordering", () => {
     const onFlowComplete = vi.fn();
     const onFlowError = vi.fn();
     new Peer(t, { handler: { onFlowStart: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }), onFlowComplete, onFlowError } });
-    t.receive({ jsonrpc: "2.0", id: "s", method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "match", flow_id: "m2", params: { dcql_query: query } } });
+    t.receive({ jsonrpc: "2.0", id: "s", method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "match", flow_id: "m2", params: { dcql_query: query } } });
     await settle();
     t.receive(complete("m2", { satisfiable: true, vct: "urn:eudi:pid:1" }));
     await settle();
@@ -413,7 +413,7 @@ describe("Peer: match flows and validator ordering", () => {
 describe("Peer: flow context bookkeeping", () => {
   const settle = () => new Promise((r) => setTimeout(r, 10));
   const query = { credentials: [{ id: "pid" }] };
-  const complete = (flowId: string, result?: unknown, wmp: unknown = { version: "0.1" }) => ({
+  const complete = (flowId: string, result?: unknown, wmp: unknown = { version: "0.1", session_id: "ses-1" }) => ({
     jsonrpc: "2.0" as const,
     method: "wmp.flow.complete",
     params: { ...(wmp === null ? {} : { wmp }), flow_id: flowId, ...(result === undefined ? {} : { result }) },
@@ -422,7 +422,7 @@ describe("Peer: flow context bookkeeping", () => {
     jsonrpc: "2.0" as const,
     id,
     method: "wmp.flow.start",
-    params: { wmp: { version: "0.1" }, flow_type: type, flow_id: flowId, params },
+    params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: type, flow_id: flowId, params },
   });
   const secret = { satisfiable: true, claims: { name: "secret" } };
 
@@ -456,7 +456,9 @@ describe("Peer: flow context bookkeeping", () => {
     await settle();
     t.receive(start("s2", "other", "m1")); // same id, another type
     await settle();
-    expect((t.sent[1] as Response).error).toMatchObject({ code: -32602 });
+    // Core 6.2 (spec #83): a start whose flow_id was already used, live or
+    // ended, is -31006 {"reason":"flow_id_in_use","retryable":false}.
+    expect((t.sent[1] as Response).error).toMatchObject({ code: -31006, data: { reason: "flow_id_in_use", retryable: false } });
     t.receive(complete("m1", secret)); // still a match flow
     await settle();
     expect(onFlowComplete).not.toHaveBeenCalled();
@@ -496,17 +498,20 @@ describe("Peer: flow context bookkeeping", () => {
     expect(t.sent).toHaveLength(2);
   });
 
-  it("refuses a duplicate active outgoing start and a flow.cancel frees the id", async () => {
+  it("refuses a duplicate active outgoing start, and a flow.cancel ends the flow but keeps its id used", async () => {
     const t = new MockTransport();
     const peer = new Peer(t, { handler: { onFlowCancel: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, status: "cancelled" }) } });
     peer.startFlow("sign", "f1", {}).catch(() => {});
     await settle();
-    await expect(peer.startFlow("sign", "f1", {})).rejects.toMatchObject({ code: -32602 });
-    t.receive({ jsonrpc: "2.0", id: "c", method: "wmp.flow.cancel", params: { wmp: { version: "0.1" }, flow_id: "f1" } });
+    // Core 6.2 (spec #83): a start whose flow_id is already used in the
+    // session — live or ended — is -31006, retryable false.
+    await expect(peer.startFlow("sign", "f1", {})).rejects.toMatchObject({ code: -31006, data: { reason: "flow_id_in_use", retryable: false } });
+    t.receive({ jsonrpc: "2.0", id: "c", method: "wmp.flow.cancel", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: "f1" } });
     await settle();
-    peer.startFlow("sign", "f1", {}).catch(() => {});
-    await settle();
-    expect(t.sent.filter((m) => (m as { method?: string }).method === "wmp.flow.start")).toHaveLength(2);
+    // The cancel ended the flow — but the id is the session's for good
+    // (Core 6.1): a cancelled flow is ended, not freed.
+    await expect(peer.startFlow("sign", "f1", {})).rejects.toMatchObject({ code: -31006 });
+    expect(t.sent.filter((m) => (m as { method?: string }).method === "wmp.flow.start")).toHaveLength(1);
   });
 
   it("at capacity a new start is refused instead of evicting an existing flow's context", async () => {
@@ -553,7 +558,7 @@ describe("Peer: finished flows release their context", () => {
     jsonrpc: "2.0" as const,
     id: `s${i}`,
     method: "wmp.flow.start",
-    params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: `f${i}`, params: {} },
+    params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: `f${i}`, params: {} },
   });
 
   async function responder() {
@@ -588,7 +593,7 @@ describe("Peer: finished flows release their context", () => {
     expect(t.sent.filter((m) => (m as Response).error)).toHaveLength(0);
   });
 
-  it("an outgoing flowCancel that succeeds frees the id (and a failed one does not)", async () => {
+  it("an outgoing flowCancel ends the flow and keeps its id used, failed or not (Core 6.1)", async () => {
     const t = new MockTransport();
     const peer = new Peer(t, {});
     peer.startFlow("sign", "f1", {}).catch(() => {});
@@ -598,14 +603,17 @@ describe("Peer: finished flows release their context", () => {
     // the cancel fails: the flow is still active
     t.receive({ jsonrpc: "2.0", id: (t.sent[1] as { id: string }).id, error: { code: -31006, message: "no" } });
     await expect(c1).rejects.toBeDefined();
-    await expect(peer.startFlow("sign", "f1", {})).rejects.toMatchObject({ code: -32602 });
+    // still live, so the id is in use (Core 6.2, spec #83): -31006, not -32602.
+    await expect(peer.startFlow("sign", "f1", {})).rejects.toMatchObject({ code: -31006, data: { reason: "flow_id_in_use", retryable: false } });
     const c2 = peer.flowCancel("f1");
     await settle();
     t.receive({ jsonrpc: "2.0", id: (t.sent[2] as { id: string }).id, result: { wmp: { version: "0.1" }, flow_id: "f1", status: "cancelled" } });
     await c2;
+    // The cancel ended the flow — an ended id is used for good: the restart
+    // is refused, and only a failed start ever returned an id.
     peer.startFlow("sign", "f1", {}).catch(() => {});
     await settle();
-    expect(t.sent.filter((m) => (m as { method?: string }).method === "wmp.flow.start")).toHaveLength(2);
+    expect(t.sent.filter((m) => (m as { method?: string }).method === "wmp.flow.start")).toHaveLength(1);
   });
 });
 
@@ -613,7 +621,7 @@ describe("Peer: finished flows, malformed envelopes and sessions (round 4)", () 
   const settle = () => new Promise((r) => setTimeout(r, 10));
   const query = { credentials: [{ id: "pid" }] };
   const secret = { satisfiable: true, claims: { name: "secret" } };
-  const complete = (flowId: string, result?: unknown, wmp: unknown = { version: "0.1" }) => ({
+  const complete = (flowId: string, result?: unknown, wmp: unknown = { version: "0.1", session_id: "ses-1" }) => ({
     jsonrpc: "2.0" as const,
     method: "wmp.flow.complete",
     params: { ...(wmp === null ? {} : { wmp }), flow_id: flowId, ...(result === undefined ? {} : { result }) },
@@ -622,7 +630,7 @@ describe("Peer: finished flows, malformed envelopes and sessions (round 4)", () 
     jsonrpc: "2.0" as const,
     id,
     method: "wmp.flow.start",
-    params: { wmp: { version: "0.1" }, flow_type: "match", flow_id: flowId, params: { dcql_query: query } },
+    params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "match", flow_id: flowId, params: { dcql_query: query } },
   });
   const matchPeer = () => {
     const t = new MockTransport();
@@ -667,19 +675,23 @@ describe("Peer: finished flows, malformed envelopes and sessions (round 4)", () 
     expect(onFlowComplete).toHaveBeenCalledTimes(1);
   });
 
-  it("an ended flow holds no active slot, and a restarted id is judged afresh", async () => {
+  it("an ended flow holds no active slot, and its id is the session's for good (Core 6.1, spec #83)", async () => {
     const { t, onFlowComplete, onFlowError } = matchPeer();
     t.receive(startMatch("s1", "m1"));
     await settle();
     t.receive(complete("m1", { satisfiable: true }));
     await settle();
-    t.receive(startMatch("s2", "m1")); // the id is free again
+    expect(onFlowComplete).toHaveBeenCalledTimes(1);
+    // The ended id is never restarted: the start is -31006 flow_id_in_use,
+    // and the flow that holds the id is untouched (no restart to judge).
+    t.receive(startMatch("s2", "m1"));
     await settle();
-    expect((t.sent[1] as Response).error).toBeUndefined();
+    expect((t.sent[1] as Response).error).toMatchObject({ code: -31006, data: { reason: "flow_id_in_use", retryable: false } });
     t.receive(complete("m1", secret));
     await settle();
+    // A repeat of the ended flow's terminal message is ignored as a repeat.
     expect(onFlowComplete).toHaveBeenCalledTimes(1);
-    expect(onFlowError).toHaveBeenCalledTimes(1);
+    expect(onFlowError).toHaveBeenCalledTimes(0);
   });
 
   async function clientSession(sid: string, t: MockTransport, peer: Peer) {
@@ -695,7 +707,8 @@ describe("Peer: finished flows, malformed envelopes and sessions (round 4)", () 
     await clientSession("ses-1", t, peer);
     peer.startFlow("sign", "f1", {}).catch(() => {});
     await settle();
-    await expect(peer.startFlow("sign", "f1", {})).rejects.toMatchObject({ code: -32602 }); // active in ses-1
+    // Core 6.2 (spec #83): the id is in use, live — -31006, not -32602.
+    await expect(peer.startFlow("sign", "f1", {})).rejects.toMatchObject({ code: -31006, data: { reason: "flow_id_in_use", retryable: false } });
     await peer.closeSession();
     await clientSession("ses-2", t, peer);
     peer.startFlow("sign", "f1", {}).catch(() => {}); // the id is usable in the new session
@@ -722,12 +735,12 @@ describe("Peer: finished flows, malformed envelopes and sessions (round 4)", () 
       });
       return { t, onFlowComplete };
     })();
-    const start = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: "f1", params: {} } });
+    const start = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: "f1", params: {} } });
     t.receive(start("a"));
     await settle();
     t.receive(start("b")); // duplicate while active
     await settle();
-    expect((t.sent[1] as Response).error?.code).toBe(-32602);
+    expect((t.sent[1] as Response).error).toMatchObject({ code: -31006, data: { reason: "flow_id_in_use", retryable: false } });
     t.receive({ jsonrpc: "2.0", id: "c", method: "wmp.session.create", params: { wmp: { version: "0.1" }, security: { mode: "tls" } } });
     await settle();
     t.receive(start("d")); // allowed in the new session
@@ -754,11 +767,18 @@ describe("Peer: finished flows, malformed envelopes and sessions (round 4)", () 
 
   it("an incoming session.close alone frees the closed session's flow ids", async () => {
     const t = new MockTransport();
-    new Peer(t, { handler: { onFlowStart: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }) } });
-    const start = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: "f1", params: {} } });
+    new Peer(t, {
+      handler: {
+        onSessionCreate: async () => ({ wmp: { version: "0.1", session_id: "ses-1" }, capabilities: {}, security: { mode: "tls" } }),
+        onFlowStart: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }),
+      },
+    });
+    t.receive({ jsonrpc: "2.0" as const, id: "c", method: "wmp.session.create", params: { wmp: { version: "0.1" }, security: { mode: "tls" } } });
+    await settle();
+    const start = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: "f1", params: {} } });
     t.receive(start("a"));
     await settle();
-    t.receive({ jsonrpc: "2.0", method: "wmp.session.close", params: { wmp: { version: "0.1" }, reason: "complete" } });
+    t.receive({ jsonrpc: "2.0", method: "wmp.session.close", params: { wmp: { version: "0.1", session_id: "ses-1" }, reason: "complete" } });
     await settle();
     t.receive(start("b"));
     await settle();
@@ -775,7 +795,8 @@ describe("Peer: finished flows, malformed envelopes and sessions (round 4)", () 
     await settle();
     t.receive({ jsonrpc: "2.0", id: (t.sent.at(-1) as { id: string }).id, result: { wmp: { version: "0.1", session_id: "ses-1" }, resumed: true, missed_messages: 0, resumption_token: "rt2", security: { mode: "tls" } } });
     await resume;
-    await expect(peer.startFlow("sign", "f1", {})).rejects.toMatchObject({ code: -32602 }); // still active
+    // Core 6.2 (spec #83): the id is in use, live — -31006, not -32602.
+    await expect(peer.startFlow("sign", "f1", {})).rejects.toMatchObject({ code: -31006, data: { reason: "flow_id_in_use", retryable: false } });
     const other = peer.resumeSession();
     await settle();
     t.receive({ jsonrpc: "2.0", id: (t.sent.at(-1) as { id: string }).id, result: { wmp: { version: "0.1", session_id: "ses-2" }, resumed: true, missed_messages: 0, security: { mode: "tls" } } });
@@ -788,8 +809,8 @@ describe("Peer: finished flows, malformed envelopes and sessions (round 4)", () 
 
 describe("Peer: bounded terminal history (round 5)", () => {
   const settle = () => new Promise((r) => setTimeout(r, 10));
-  const complete = (flowId: string) => ({ jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1" }, flow_id: flowId, result: { credentials: [] } } });
-  const start = (id: string, flowId: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: flowId, params: {} } });
+  const complete = (flowId: string) => ({ jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flowId, result: { credentials: [] } } });
+  const start = (id: string, flowId: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: flowId, params: {} } });
 
   it("a terminal message for a flow never started here is delivered but not remembered", async () => {
     const t = new MockTransport();
@@ -824,10 +845,12 @@ describe("Peer: bounded terminal history (round 5)", () => {
     t.receive(start("s2", "one-more")); // refused: the history is full
     await settle();
     expect((t.sent.at(-1) as Response).error?.code).toBe(-31007);
-    t.receive(start("s3", "old-0")); // reuse of an id already in the history is allowed (it does not grow it)
+    // An id already used in the session is never restarted (Core 6.1,
+    // spec #83): the history does not grow, and nothing is evicted.
+    t.receive(start("s3", "old-0"));
     await settle();
-    expect((t.sent.at(-1) as Response).error).toBeUndefined();
-    // nothing was evicted: a repeat of an old terminal is still a repeat
+    expect((t.sent.at(-1) as Response).error).toMatchObject({ code: -31006, data: { reason: "flow_id_in_use", retryable: false } });
+    // a repeat of an old terminal is still a repeat
     t.receive(complete("old-1"));
     await settle();
     expect(onFlowComplete).toHaveBeenCalledTimes(1);
@@ -836,7 +859,7 @@ describe("Peer: bounded terminal history (round 5)", () => {
 
 describe("Peer: a responder-only peer tracks the session it serves (round 8)", () => {
   const settle = () => new Promise((r) => setTimeout(r, 10));
-  const start = (id: string, flowId: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: flowId, params: {} } });
+  const start = (id: string, flowId: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: flowId, params: {} } });
   const mkPeer = (resumeId: () => string) => {
     const t = new MockTransport();
     const onFlowComplete = vi.fn();
@@ -899,7 +922,7 @@ describe("Peer: a responder-only peer tracks the session it serves (round 8)", (
     await settle();
     t.receive(start("b", "f1"));
     await settle();
-    expect((t.sent.at(-1) as Response).error?.code).toBe(-32602); // still active
+    expect((t.sent.at(-1) as Response).error).toMatchObject({ code: -31006, data: { reason: "flow_id_in_use", retryable: false } }); // still active
   });
 
   it("a resume of a different session drops the old flow state, of the same one keeps it", async () => {
@@ -916,7 +939,7 @@ describe("Peer: a responder-only peer tracks the session it serves (round 8)", (
     await resume("r1"); // the same session
     t.receive(start("b", "f1"));
     await settle();
-    expect((t.sent.at(-1) as Response).error?.code).toBe(-32602); // kept: still active
+    expect((t.sent.at(-1) as Response).error).toMatchObject({ code: -31006, data: { reason: "flow_id_in_use", retryable: false } }); // kept: still active
     target = "ses-2";
     await resume("r2"); // another session
     expect(peer.session).toBe("ses-2");

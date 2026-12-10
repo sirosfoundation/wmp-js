@@ -1,13 +1,22 @@
 import { describe, it, expect } from "vitest";
 import { TsMlsProvider } from "../src/mls-provider.js";
-import { CipherSuiteX25519AES128GCM } from "../src/mls.js";
+import { CipherSuiteX25519AES128GCM, keyPackageRef } from "../src/mls.js";
 
 describe("TsMlsProvider", () => {
   it("generates a key package", async () => {
     const provider = new TsMlsProvider({ identity: "alice" });
     const kp = await provider.generateKeyPackage(CipherSuiteX25519AES128GCM);
 
-    expect(kp.id).toMatch(/^kp-/);
+    // The published id is the KeyPackageRef computed from the package
+    // (MLS 2.3, RFC 9420 5.2): base64url without padding — never an
+    // invented handle. The ref is over exactly the bytes `key_package`
+    // carries, which is what a recipient recomputes.
+    expect(kp.id).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(kp.id).not.toContain("=");
+    const raw = atob(kp.key_package.replace(/-/g, "+").replace(/_/g, "/"));
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    expect(kp.id).toBe(keyPackageRef(bytes));
     expect(kp.cipher_suite).toBe(CipherSuiteX25519AES128GCM);
     expect(kp.key_package).toBeTruthy();
     expect(kp.expires).toBeTruthy();

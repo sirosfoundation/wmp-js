@@ -587,7 +587,9 @@ describe("continuations belong to their own request", () => {
     await settle(30);
     t.receive({ ...start("sign", "dup", sign()), id: "s-dup-2" }); // a duplicate while the first response is in flight
     await settle(30);
-    expect(t.sent.find((m) => (m as { id?: string }).id === "s-dup-2")).toMatchObject({ error: { code: -32602 } });
+    // Core 6.2 (spec #83): the id is in use while its start is in flight —
+    // -31006 flow_id_in_use, retryable false.
+    expect(t.sent.find((m) => (m as { id?: string }).id === "s-dup-2")).toMatchObject({ error: { code: -31006, data: { reason: "flow_id_in_use", retryable: false } } });
     release();
     await settle(60);
     expect(onSign).toHaveBeenCalledTimes(1);
@@ -852,7 +854,7 @@ describe("a start whose response cannot be delivered leaves nothing behind (roun
 });
 
 describe("work is bound to its flow generation (round 5)", () => {
-  const cancelReq = (flowId: string) => ({ jsonrpc: "2.0" as const, id: `c-${flowId}`, method: "wmp.flow.cancel", params: { wmp: { version: "0.1" }, flow_id: flowId } });
+  const cancelReq = (flowId: string) => ({ jsonrpc: "2.0" as const, id: `c-${flowId}`, method: "wmp.flow.cancel", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flowId } });
 
   async function setupWallet(onSign: (flow: SignFlow) => void | Promise<void>, onMatch?: never) {
     const t = new MockTransport();
@@ -885,9 +887,9 @@ describe("work is bound to its flow generation (round 5)", () => {
     };
     t.receive({ ...start("sign", "x", sign({ action: "generate_proof", nonce: "OLD" })), id: "s-1" });
     await settle(30);
-    t.receive(cancelReq("x")); // the flow is cancelled: its id is free
+    t.receive(cancelReq("x")); // the flow is cancelled: its id is used for good (Core 6.1)
     await settle(30);
-    t.receive({ ...start("sign", "x", sign({ action: "generate_proof", nonce: "NEW" })), id: "s-2" });
+    t.receive({ ...start("sign", "y", sign({ action: "generate_proof", nonce: "NEW" })), id: "s-2" });
     await settle(30);
     release(); // now the first response goes out and its continuation would run
     await settle(80);
@@ -906,17 +908,17 @@ describe("work is bound to its flow generation (round 5)", () => {
     await settle(40);
     t.receive(cancelReq("x"));
     await settle(30);
-    t.receive({ ...start("sign", "x", sign({ action: "generate_proof", nonce: "NEW" })), id: "s-new" });
+    t.receive({ ...start("sign", "y", sign({ action: "generate_proof", nonce: "NEW" })), id: "s-new" });
     await settle(40);
     expect(flows).toHaveLength(2);
     t.sent.length = 0;
     await expect(flows[0].complete({ proof_jwt: "stale" })).rejects.toThrow(/no longer active/);
     await expect(flows[0].reject()).rejects.toThrow(/no longer active/);
     expect(t.sent).toHaveLength(0); // nothing reached the orchestrator
-    expect(peer.flowGeneration("x")).toBeDefined(); // the replacement is still registered
+    expect(peer.flowGeneration("y")).toBeDefined(); // the new flow is still registered
     await flows[1].complete({ proof_jwt: "fresh" }); // and can finish normally
     expect(t.sent).toHaveLength(1);
-    expect(peer.flowGeneration("x")).toBeUndefined();
+    expect(peer.flowGeneration("y")).toBeUndefined();
   });
 
   it("a cancelled match flow's callback does not run", async () => {
@@ -951,22 +953,24 @@ describe("work is bound to its flow generation (round 5)", () => {
   it("Peer.notifyFlow refuses another generation and only retires its own", async () => {
     const t = new MockTransport();
     const peer = new Peer(t, { handler: { onFlowStart: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }), onFlowCancel: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, status: "cancelled" }) } });
-    t.receive({ jsonrpc: "2.0", id: "a", method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: "f", params: {} } });
+    t.receive({ jsonrpc: "2.0", id: "a", method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: "f", params: {} } });
     await settle();
     const gen1 = peer.flowGeneration("f");
     expect(gen1).toBeDefined();
     t.receive(cancelReq("f"));
     await settle();
     expect(peer.flowGeneration("f")).toBeUndefined();
-    t.receive({ jsonrpc: "2.0", id: "b", method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: "f", params: {} } });
+    t.receive({ jsonrpc: "2.0", id: "b", method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: "g", params: {} } });
     await settle();
-    const gen2 = peer.flowGeneration("f");
+    const gen2 = peer.flowGeneration("g");
     expect(gen2).toBeDefined();
     expect(gen2).not.toBe(gen1);
-    await expect(peer.notifyFlow(gen1, "wmp.flow.complete", { wmp: { version: "0.1" }, flow_id: "f", result: {} })).rejects.toThrow();
-    expect(peer.flowGeneration("f")).toBe(gen2);
-    await peer.notifyFlow(gen2, "wmp.flow.complete", { wmp: { version: "0.1" }, flow_id: "f", result: {} });
-    expect(peer.flowGeneration("f")).toBeUndefined();
+    // The cancelled flow's generation sends nothing (Core 6.1: its id is not
+    // restarted, and its stale generation retires nobody else's flow).
+    await expect(peer.notifyFlow(gen1, "wmp.flow.complete", { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: "f", result: {} })).rejects.toThrow();
+    expect(peer.flowGeneration("g")).toBe(gen2);
+    await peer.notifyFlow(gen2, "wmp.flow.complete", { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: "g", result: {} });
+    expect(peer.flowGeneration("g")).toBeUndefined();
   });
 });
 
@@ -988,9 +992,9 @@ describe("a missing record authorizes nothing (round 6)", () => {
         onFlowCancel: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, status: "cancelled" }),
       },
     });
-    t.receive({ jsonrpc: "2.0", id: "a", method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: "f", params: {} } });
+    t.receive({ jsonrpc: "2.0", id: "a", method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: "f", params: {} } });
     await settle();
-    t.receive({ jsonrpc: "2.0", id: "c", method: "wmp.flow.cancel", params: { wmp: { version: "0.1" }, flow_id: "f" } });
+    t.receive({ jsonrpc: "2.0", id: "c", method: "wmp.flow.cancel", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: "f" } });
     await settle();
     t.sent.length = 0;
     const late = boundNotifier(peer, "f"); // made after the flow ended
@@ -1004,8 +1008,8 @@ describe("retiring after a slow send (round 5)", () => {
   it("a terminal still being sent does not retire a replacement started meanwhile", async () => {
     const t = new MockTransport();
     const peer = new Peer(t, { handler: { onFlowStart: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }), onFlowCancel: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, status: "cancelled" }) } });
-    const startReq = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: "f", params: {} } });
-    t.receive(startReq("a"));
+    const startReq = (id: string, flowId: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: flowId, params: {} } });
+    t.receive(startReq("a", "f"));
     await settle();
     const gen1 = peer.flowGeneration("f");
     let release!: () => void;
@@ -1015,22 +1019,27 @@ describe("retiring after a slow send (round 5)", () => {
       if ((m as { method?: string }).method === "wmp.flow.complete") await gate;
       await realSend(m);
     };
-    const sending = peer.notifyFlow(gen1, "wmp.flow.complete", { wmp: { version: "0.1" }, flow_id: "f", result: {} });
+    const sending = peer.notifyFlow(gen1, "wmp.flow.complete", { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: "f", result: {} });
     await settle();
-    t.receive({ jsonrpc: "2.0", id: "c", method: "wmp.flow.cancel", params: { wmp: { version: "0.1" }, flow_id: "f" } });
+    t.receive({ jsonrpc: "2.0", id: "c", method: "wmp.flow.cancel", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: "f" } });
     await settle();
     t.sent.length = 0;
-    t.receive(startReq("b")); // a replacement under the same id while the old terminal is still on its way
+    t.receive(startReq("b", "g")); // a fresh id's flow while the old terminal is still on its way
     await settle();
-    expect((t.sent[0] as Response).error?.code).toBe(-32602); // refused: the old completion must not land on it
-    expect(peer.flowGeneration("f")).toBeUndefined();
+    expect((t.sent[0] as Response).error).toBeUndefined(); // accepted: the old completion cannot land on it
+    expect(peer.flowGeneration("g")).toBeDefined();
     release();
     await sending;
     t.sent.length = 0;
-    t.receive(startReq("c")); // once the send finished the id is free again
+    // Once the send finished, the flow it completed is ended — its id is the
+    // session's for good (Core 6.1, spec #83): the restart is refused.
+    t.receive(startReq("c", "f"));
     await settle();
-    expect((t.sent[0] as Response).error).toBeUndefined();
-    expect(peer.flowGeneration("f")).toBeDefined();
+    expect((t.sent[0] as Response).error).toMatchObject({ code: -31006, data: { reason: "flow_id_in_use", retryable: false } });
+    // A fresh id starts cleanly.
+    t.receive(startReq("d", "h"));
+    await settle();
+    expect(peer.flowGeneration("h")).toBeDefined();
   });
 });
 
@@ -1128,14 +1137,18 @@ describe("select_credentials is refused before any handler sees it (round 9)", (
     expect(onFlowAction).toHaveBeenCalledTimes(1);
   });
 
-  it("after a refusal the flow is gone: its id can start again", async () => {
+  it("after a refusal the flow is ended: its id is used for good, a fresh one starts (Core 6.1, spec #83)", async () => {
     const { t } = await orchestrator();
     t.receive(action("a1", { consent: true, selections: [{ credential_id: "c" }] }));
     await settle(40);
     t.sent.length = 0;
+    // The refusal synthesized the flow's terminal: the id never restarts.
     t.receive({ jsonrpc: "2.0", id: "s2", method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "oid4vp", flow_id: "vp-1", params: { request_uri: "openid4vp://x" } } });
     await settle();
-    expect((t.sent[0] as Response).error).toBeUndefined();
+    expect((t.sent[0] as Response).error).toMatchObject({ code: -31006, data: { reason: "flow_id_in_use", retryable: false } });
+    t.receive({ jsonrpc: "2.0", id: "s3", method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "oid4vp", flow_id: "vp-2", params: { request_uri: "openid4vp://x" } } });
+    await settle();
+    expect((t.sent[1] as Response).error).toBeUndefined();
   });
 });
 
@@ -1144,13 +1157,13 @@ describe("locally ended flows join the history, and a presentation must be a rea
     const t = new MockTransport();
     const peer = new Peer(t, { handler: { onFlowStart: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }), onFlowComplete: vi.fn() } });
     const seen = (peer as unknown as { terminalSeen: Map<string, string> }).terminalSeen;
-    t.receive({ jsonrpc: "2.0", id: "a", method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: "f1", params: {} } });
+    t.receive({ jsonrpc: "2.0", id: "a", method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: "f1", params: {} } });
     await settle();
     await peer.flowComplete("f1", {});
     expect(seen.get("f1")).toBe("ended");
-    t.receive({ jsonrpc: "2.0", id: "b", method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: "f2", params: {} } });
+    t.receive({ jsonrpc: "2.0", id: "b", method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: "f2", params: {} } });
     await settle();
-    await peer.notifyFlow(peer.flowGeneration("f2"), "wmp.flow.complete", { wmp: { version: "0.1" }, flow_id: "f2", result: {} });
+    await peer.notifyFlow(peer.flowGeneration("f2"), "wmp.flow.complete", { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: "f2", result: {} });
     expect(seen.get("f2")).toBe("ended");
   });
 
@@ -1297,7 +1310,7 @@ describe("a malformed action envelope is not let through (round 11)", () => {
     const t = new MockTransport();
     const onFlowAction = vi.fn(async (p: { wmp: never; flow_id: string; action: string }) => ({ wmp: p.wmp, flow_id: p.flow_id, action: p.action, status: "accepted" }));
     new Peer(t, { handler: { onFlowAction: onFlowAction as never } });
-    t.receive({ jsonrpc: "2.0", id: "a", method: "wmp.flow.action", params: { flow_id: "other", action: "cancel" } } as never);
+    t.receive({ jsonrpc: "2.0", id: "a", method: "wmp.flow.action", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: "other", action: "cancel" } } as never);
     await settle(40);
     expect(onFlowAction).toHaveBeenCalledTimes(1);
   });

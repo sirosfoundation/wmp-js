@@ -33,7 +33,7 @@ import {
 } from "ts-mls";
 
 import { WMPError } from "./jsonrpc.js";
-import { CipherSuiteP256AES128GCM, CipherSuiteX25519AES128GCM, MLSMethod } from "./mls.js";
+import { CipherSuiteP256AES128GCM, CipherSuiteX25519AES128GCM, MLSMethod, validateKeyPackages } from "./mls.js";
 import { createRequestProof, fromBase64, toBase64, toBase64Url, type RequestProofSigner } from "./proof.js";
 import { canonicalize, signContent } from "./signature.js";
 import { ErrorCode, Method, VERSION, type Capabilities, type IdentityAssertion, type SecurityMode } from "./types.js";
@@ -468,12 +468,27 @@ async function resolveRecipient(client: QerdsClient, recipient: string): Promise
   const doc = resolved(await client.call(Method.Resolve, { wmp: client.meta(), type: "mls_key_packages", uri: recipient }));
   const list = doc.key_packages;
   if (!Array.isArray(list) || list.length === 0) throw new Error(`${recipient} has no KeyPackage`);
-  return list.map((kp) => {
+  const out = list.map((kp) => {
     if (!isObject(kp) || typeof kp.key_package !== "string" || kp.key_package === "" || !Number.isInteger(kp.cipher_suite)) {
       throw new Error(`a KeyPackage of ${recipient} is malformed`);
     }
-    return kp as unknown as QerdsKeyPackage;
+    return {
+      id: typeof kp.id === "string" ? kp.id : "",
+      cipher_suite: kp.cipher_suite as number,
+      key_package: kp.key_package,
+      expires: "",
+    };
   });
+  // The recipient of a list must not trust id: it recomputes each
+  // KeyPackageRef from key_package and treats an entry whose id differs as
+  // invalid (WMP MLS 2.3) — a lying list is refused here, before any group
+  // is built on it.
+  try {
+    validateKeyPackages(out);
+  } catch (err) {
+    throw new Error(`${recipient}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return out;
 }
 
 /** The cipher suites the session negotiated, when it names any. */

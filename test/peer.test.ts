@@ -292,7 +292,7 @@ describe("Peer", () => {
 
     transport.receive(
       createRequest(Method.SessionAuthenticate, {
-        wmp: { version: "0.1" },
+        wmp: { version: "0.1", session_id: "ses-1" },
         auth: { type: "bearer", token: "tok" },
       }) as Message,
     );
@@ -332,7 +332,7 @@ describe("Peer", () => {
 
     transport.receive(
       createNotification(Method.MessageAck, {
-        wmp: { version: "0.1" },
+        wmp: { version: "0.1", session_id: "ses-1" },
         message_ids: ["m1"],
         status: "received",
       }) as Message,
@@ -396,7 +396,7 @@ describe("Peer", () => {
 
     transport.receive(
       createNotification(Method.MessageAck, {
-        wmp: { version: "0.1" },
+        wmp: { version: "0.1", session_id: "ses-1" },
         message_ids: ["m1"],
         status: AckStatus.Rejected,
         reason: {
@@ -430,7 +430,7 @@ describe("Peer", () => {
 
     transport.receive(
       createRequest(Method.MessagePoll, {
-        wmp: { version: "0.1" },
+        wmp: { version: "0.1", session_id: "ses-1" },
       }) as Message,
     );
     await new Promise((r) => setTimeout(r, 10));
@@ -449,7 +449,7 @@ describe("Peer", () => {
 
     transport.receive(
       createNotification(Method.MessageStatus, {
-        wmp: { version: "0.1" },
+        wmp: { version: "0.1", session_id: "ses-1" },
         message_id: "m1",
         status: "delivered",
       }) as Message,
@@ -472,7 +472,7 @@ describe("Peer", () => {
 
     transport.receive(
       createRequest(Method.CapabilityUpdate, {
-        wmp: { version: "0.1" },
+        wmp: { version: "0.1", session_id: "ses-1" },
         add: { relay: {} },
       }) as Message,
     );
@@ -495,7 +495,7 @@ describe("Peer", () => {
 
     transport.receive(
       createRequest(Method.CapabilityList, {
-        wmp: { version: "0.1" },
+        wmp: { version: "0.1", session_id: "ses-1" },
       }) as Message,
     );
     await new Promise((r) => setTimeout(r, 10));
@@ -528,7 +528,7 @@ describe("Peer", () => {
 
     transport.receive(
       createRequest(Method.MessagePoll, {
-        wmp: { version: "0.1" },
+        wmp: { version: "0.1", session_id: "ses-1" },
       }) as Message,
     );
     await new Promise((r) => setTimeout(r, 10));
@@ -544,7 +544,7 @@ describe("Peer", () => {
 
     transport.receive(
       createRequest(Method.CapabilityUpdate, {
-        wmp: { version: "0.1" },
+        wmp: { version: "0.1", session_id: "ses-1" },
         add: {},
       }) as Message,
     );
@@ -695,5 +695,172 @@ describe("classifyDeliverError: the client recognizes the deliver errors (Core 5
   it("classifies the error a WMPError carries", () => {
     const err = unsupportedError("messaging");
     expect(classifyDeliverError(err)).toEqual({ kind: "messaging_not_supported" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The no-session rule (Core 3.2, transport 4.5, spec #80): a session-scoped
+// request other than wmp.session.create names its session on every binding;
+// one that names none is -32602 and is not run. Exempt exactly as the spec
+// names: the create, the resume (params.session_id), the MLS fetch
+// (params.sessions) and the sessionless relay.register. A method nobody
+// knows is still -32601.
+// ---------------------------------------------------------------------------
+
+describe("Peer: the no-session rule (Core 3.2, spec #80)", () => {
+  const settle = () => new Promise((r) => setTimeout(r, 10));
+
+  it("refuses a session-scoped request that names no session, and does not run it", async () => {
+    const transport = new MockTransport();
+    const onFlowStart = vi.fn(async (p: FlowStartParams) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }));
+    const onMessageDeliver = vi.fn();
+    new Peer(transport, { handler: { onFlowStart, onMessageDeliver } });
+
+    transport.receive(createRequest(Method.FlowStart, { wmp: { version: "0.1" }, flow_type: "x", flow_id: "f1" }) as Message);
+    await settle();
+    const resp = transport.sent[0] as unknown as { error: { code: number; data?: unknown } };
+    expect(resp.error).toEqual({ code: -32602, message: "Invalid params", data: { reason: "session id required" } });
+    expect(onFlowStart).not.toHaveBeenCalled();
+
+    transport.receive(createNotification(Method.MessageDeliver, { wmp: { version: "0.1" }, to: [], body: "x" }) as Message);
+    await settle();
+    expect(onMessageDeliver).not.toHaveBeenCalled(); // a notification that names none is not run either
+  });
+
+  it("runs the same request when it names a session", async () => {
+    const transport = new MockTransport();
+    const onFlowStart = vi.fn(async (p: FlowStartParams) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }));
+    new Peer(transport, { handler: { onFlowStart } });
+    transport.receive(createRequest(Method.FlowStart, { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: "f1" }) as Message);
+    await settle();
+    expect(onFlowStart).toHaveBeenCalledTimes(1);
+    expect((transport.sent[0] as { error?: unknown }).error).toBeUndefined();
+  });
+
+  it("exempts exactly the four the spec names", async () => {
+    const transport = new MockTransport();
+    const onSessionCreate = vi.fn(async () => ({ wmp: { version: "0.1", session_id: "ses-1" }, capabilities: {}, security: { mode: "tls" } }));
+    const onSessionResume = vi.fn(async () => ({ wmp: { version: "0.1", session_id: "ses-1" }, resumed: true, missed_messages: 0, security: { mode: "tls" } }));
+    new Peer(transport, { handler: { onSessionCreate, onSessionResume } });
+    // The create names no session (the server assigns it); the resume selects
+    // its session by params.session_id.
+    transport.receive(createRequest(Method.SessionCreate, { wmp: { version: "0.1" }, security: { mode: "tls" } }) as Message);
+    await settle();
+    expect(onSessionCreate).toHaveBeenCalledTimes(1);
+    transport.receive(createRequest(Method.SessionResume, { wmp: { version: "0.1" }, session_id: "ses-1", resumption_token: "t" }) as Message);
+    await settle();
+    expect(onSessionResume).toHaveBeenCalledTimes(1);
+    expect((transport.sent[1] as { error?: unknown }).error).toBeUndefined();
+  });
+
+  it("a method nobody knows is still -32601, not the session rule", async () => {
+    const transport = new MockTransport();
+    new Peer(transport, {});
+    transport.receive(createRequest("wmp.unknown.method", { wmp: { version: "0.1" } }) as Message);
+    await settle();
+    expect((transport.sent[0] as unknown as { error: { code: number } }).error.code).toBe(-32601);
+  });
+
+  it("a registered profile method that names no session is -32602", async () => {
+    const transport = new MockTransport();
+    const peer = new Peer(transport, {});
+    peer.use({
+      name: "test-profile",
+      capabilities: () => [],
+      init: () => {},
+      methods: () => ["wmp.test.method"],
+      handleMethod: async () => ({}),
+    } as never);
+    transport.receive(createRequest("wmp.test.method", { wmp: { version: "0.1" } }) as Message);
+    await settle();
+    expect((transport.sent[0] as unknown as { error: { code: number } }).error.code).toBe(-32602);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The sender and recipients rules of Core 5.1 (spec #74), for a session this
+// peer serves: wmp.sender must equal the session principal's participant
+// identifier (-31002), and each member of `to` must name a participant of
+// the session (-31008, the whole message refused). A peer that knows neither
+// the principal nor the participant set checks neither.
+// ---------------------------------------------------------------------------
+
+describe("Peer: the deliver sender and recipients (Core 5.1, spec #74)", () => {
+  const settle = () => new Promise((r) => setTimeout(r, 10));
+  const ALICE = "x509:san:dns:alice.example.com";
+  const BOB = "x509:san:dns:bob.example.com";
+
+  /** A responder that serves a session created by `sender` naming `participants`. */
+  async function serve(sender?: string, participants?: string[], onMessageDeliver = vi.fn()) {
+    const t = new MockTransport();
+    new Peer(t, {
+      handler: {
+        onSessionCreate: async () => ({ wmp: { version: "0.1", session_id: "ses-1" }, capabilities: { messaging: true }, security: { mode: "tls" } }),
+        onMessageDeliver,
+      },
+    });
+    t.receive(createRequest(Method.SessionCreate, {
+      wmp: { version: "0.1", ...(sender ? { sender } : {}) },
+      ...(participants ? { participants } : {}),
+      security: { mode: "tls" },
+    }) as Message);
+    await settle();
+    t.sent.length = 0;
+    return { t, onMessageDeliver };
+  }
+
+  const deliver = (sender?: string, to?: string[]) =>
+    createRequest(Method.MessageDeliver, {
+      wmp: { version: "0.1", session_id: "ses-1", ...(sender ? { sender } : {}) },
+      to: to ?? [BOB],
+      content_type: "text/plain",
+      body: "hello",
+    }) as Message;
+
+  it("a deliver whose sender is not the session principal is -31002 and is not delivered", async () => {
+    const { t, onMessageDeliver } = await serve(ALICE, [BOB]);
+    t.receive(deliver("x509:san:dns:mallory.example.com"));
+    await settle();
+    expect((t.sent[0] as unknown as { error: { code: number } }).error.code).toBe(-31002);
+    expect(onMessageDeliver).not.toHaveBeenCalled();
+  });
+
+  it("the session principal's own sender is delivered", async () => {
+    const { t, onMessageDeliver } = await serve(ALICE, [BOB]);
+    t.receive(deliver(ALICE));
+    await settle();
+    expect(onMessageDeliver).toHaveBeenCalledTimes(1);
+    expect((t.sent[0] as { error?: unknown }).error).toBeUndefined();
+  });
+
+  it("a deliver to a non-participant is -31008 and no recipient receives it", async () => {
+    const { t, onMessageDeliver } = await serve(ALICE, [BOB]);
+    // A session identifier in `to` is not a participant; nor is an unknown id.
+    for (const to of [["ses-2"], ["did:key:z6MkNobody"], [BOB, "ses-other"]]) {
+      t.sent.length = 0;
+      t.receive(deliver(ALICE, to));
+      await settle();
+      expect((t.sent[0] as unknown as { error: { code: number } }).error.code).toBe(-31008);
+    }
+    expect(onMessageDeliver).not.toHaveBeenCalled();
+  });
+
+  it("a refused notification is dropped, not answered", async () => {
+    const { t, onMessageDeliver } = await serve(ALICE, [BOB]);
+    t.receive(createNotification(Method.MessageDeliver, {
+      wmp: { version: "0.1", session_id: "ses-1", sender: "x509:san:dns:mallory.example.com" },
+      to: [BOB],
+      body: "hello",
+    }) as Message);
+    await settle();
+    expect(onMessageDeliver).not.toHaveBeenCalled();
+    expect(t.sent).toHaveLength(0);
+  });
+
+  it("a peer that recorded no principal and no participant set checks neither", async () => {
+    const { t, onMessageDeliver } = await serve(undefined, undefined);
+    t.receive(deliver("x509:san:dns:mallory.example.com", ["did:key:z6MkNobody"]));
+    await settle();
+    expect(onMessageDeliver).toHaveBeenCalledTimes(1); // neither fact is known: the transport's posture
   });
 });
