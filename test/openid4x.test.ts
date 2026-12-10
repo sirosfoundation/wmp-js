@@ -8,6 +8,8 @@ import {
   buildVCIFlowStart,
   withAttestation,
   transactionDataHashesAlgs,
+  credentialResponseEncryptionRequired,
+  SECRET_VALUE_AUXILIARY_TYPES,
 } from "../src/openid4x.js";
 import type {
   ClientAttestationProvider,
@@ -343,5 +345,42 @@ describe("transactionDataHashesAlgs", () => {
     expect(transactionDataHashesAlgs({ transaction_data_hashes_alg: "" })).toEqual([]);
     expect(transactionDataHashesAlgs({ transaction_data_hashes_alg: [1, "", "sha-256"] as never })).toEqual(["sha-256"]);
     expect(transactionDataHashesAlgs({ transaction_data_hashes_alg: 5 as never })).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// credential_response_encryption.required (profile 3.1.5.1, spec #32): true
+// when the issuer requires encryption, or when the configuration's
+// auxiliary_data_supported.to_wallet lists a type with Secret Values
+// (Auxiliary Data 7.1); otherwise false and the client may decline the key.
+// Mirrors go-wmp TestCredentialResponseEncryptionRequired case for case.
+// ---------------------------------------------------------------------------
+
+describe("credentialResponseEncryptionRequired", () => {
+  const hashCommitment = { type: "hash_commitment", alg: "sha-256", path: "/credential", required: true };
+
+  it("is true when the issuer requires encryption, whatever to_wallet says", () => {
+    expect(credentialResponseEncryptionRequired(true, undefined)).toBe(true);
+    expect(credentialResponseEncryptionRequired(true, [{ type: "display" }])).toBe(true);
+    expect(credentialResponseEncryptionRequired(true, "not even a list")).toBe(true);
+  });
+
+  it("is true when a to_wallet entry carries a Secret Value type", () => {
+    expect(credentialResponseEncryptionRequired(false, [hashCommitment])).toBe(true);
+    expect(credentialResponseEncryptionRequired(false, [{ type: "display" }, { type: "hash_commitment", alg: "sha-256", path: "/credential" }])).toBe(true);
+  });
+
+  it("is false without a Secret Value type on to_wallet", () => {
+    expect(credentialResponseEncryptionRequired(false, [{ type: "display", required: true }])).toBe(false);
+    expect(credentialResponseEncryptionRequired(false, [])).toBe(false);
+    expect(credentialResponseEncryptionRequired(false, undefined)).toBe(false);
+  });
+
+  it("an entry without a usable type is not evidence of a Secret Value", () => {
+    expect(credentialResponseEncryptionRequired(false, [{ alg: "sha-256" }, "hash_commitment", 5, null])).toBe(false);
+  });
+
+  it("the registry names hash_commitment as the one Secret Value type of auxiliary data v0.1", () => {
+    expect(SECRET_VALUE_AUXILIARY_TYPES).toEqual(["hash_commitment"]);
   });
 });

@@ -137,7 +137,8 @@ export type {
 
 // Version negotiation and errors
 export { SUPPORTED_VERSIONS, parseVersion, negotiateVersion, versionRejection } from "./version.js";
-export { unsupportedError } from "./errors.js";
+export { unsupportedError, classifyDeliverError } from "./errors.js";
+export type { DeliverRefusal } from "./errors.js";
 
 // Challenge-response signature payloads (Core §4.4.3, §4.4.5)
 export { challengeSignaturePayload, responderAuthPayload } from "./challenge.js";
@@ -175,6 +176,8 @@ export {
   withAttestation,
   transactionDataHashesAlgs,
   SubFlowRejectedError,
+  SECRET_VALUE_AUXILIARY_TYPES,
+  credentialResponseEncryptionRequired,
 } from "./openid4x.js";
 export type {
   CredentialFormatType,

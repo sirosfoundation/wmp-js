@@ -29,6 +29,7 @@ import { parseSignSubFlowParams, parseMatchStartParams } from "../src/signflow.j
 import { validateSelectCredentialsParams } from "../src/consent.js";
 import { ActionParamsError } from "../src/consent.js";
 import { WMPError } from "../src/jsonrpc.js";
+import { classifyDeliverError } from "../src/errors.js";
 import { loadManifest, loadVectors, vectorFilesOnDisk, vectorsDir, specDir, type TestVector } from "./vectors.js";
 
 // Collect all known method names from the Method constant
@@ -505,5 +506,131 @@ describe("Conformance: version negotiation vectors run against Peer", () => {
     const v = loadVectors("errors.json").find((x) => x.id === "error-unknown-flow-type")!;
     const resp = await respond(v.input);
     expect(resp.error).toEqual((v.expected_error as { error: unknown }).error);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The deliver errors of Core Section 5.1 (spec #29): the two error vectors
+// are executed against a Peer that serves the session each describes, and
+// the client-side classifier tells the two refusals apart.
+// ---------------------------------------------------------------------------
+
+describe("Conformance: the deliver errors of Core 5.1 (spec #29)", () => {
+  const vectors = loadVectors("errors.json").filter((v) =>
+    v.id === "error-deliver-to-orchestrator-no-participant" || v.id === "error-deliver-to-orchestrator-no-recipient",
+  );
+
+  it("finds both vectors", () => {
+    expect(vectors).toHaveLength(2);
+  });
+
+  /**
+   * A responder that serves the session the vector describes: the no-participant
+   * vector's session negotiated flows and sign but not messaging, the
+   * no-recipient one's negotiated messaging and this peer holds no recipient.
+   */
+  async function respondAsOrchestrator(
+    input: unknown,
+    sessionId: string,
+    capabilities: Record<string, unknown>,
+  ): Promise<Response> {
+    const t = new MockTransport();
+    new Peer(t, {
+      handler: {
+        onSessionCreate: async () => ({
+          wmp: { version: "", session_id: sessionId },
+          capabilities,
+          security: { mode: "tls" },
+        }),
+      },
+    });
+    // Bind the session first: the deliver request names it.
+    t.receive({ jsonrpc: "2.0", id: "create-1", method: "wmp.session.create", params: { wmp: { version: "0.1" }, security: { mode: "tls" } } });
+    await new Promise((r) => setTimeout(r, 10));
+    t.receive(input as never);
+    await new Promise((r) => setTimeout(r, 10));
+    return t.sent.at(-1) as Response;
+  }
+
+  const cases = [
+    { id: "error-deliver-to-orchestrator-no-participant", session: "ses-orch001", capabilities: { flows: true, sign: true } },
+    { id: "error-deliver-to-orchestrator-no-recipient", session: "ses-orch002", capabilities: { flows: true, messaging: true } },
+  ];
+
+  for (const c of cases) {
+    it(`${c.id}: the Peer answers the vector's error exactly`, async () => {
+      const v = vectors.find((x) => x.id === c.id)!;
+      const resp = await respondAsOrchestrator(v.input, c.session, c.capabilities);
+      expect(resp.error).toEqual((v.expected_error as { error: unknown }).error);
+    });
+  }
+
+  it("the client recognizes the two refusals apart (Core 5.1)", () => {
+    for (const v of vectors) {
+      const error = (v.expected_error as { error: { code: number; message: string; data?: unknown } }).error;
+      const refusal = classifyDeliverError(error);
+      if (v.id === "error-deliver-to-orchestrator-no-participant") {
+        // -31005 with data {"unsupported": "messaging"}: no negotiated messaging.
+        expect(refusal).toEqual({ kind: "messaging_not_supported" });
+      } else {
+        // -31008: messaging was negotiated, there is no recipient.
+        expect(refusal).toEqual({ kind: "no_recipient" });
+      }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The error range (Core Section 3.8, spec #91): the WMP codes live in
+// -31000..-31099, -31020 and -31022 are defined, and -31021 stays reserved.
+// ---------------------------------------------------------------------------
+
+describe("Conformance: the error range (Core 3.8, spec #91)", () => {
+  it("every WMP ErrorCode member is inside -31000..-31099", () => {
+    for (const code of knownErrorCodes) {
+      if (code <= -32000) continue; // JSON-RPC standard codes
+      expect(code, `${code} is outside the WMP range`).toBeGreaterThanOrEqual(-31099);
+      expect(code, `${code} is outside the WMP range`).toBeLessThanOrEqual(-31000);
+    }
+  });
+
+  it("-31020 Issuer not entitled and -31022 Group not found are defined members", () => {
+    expect(ErrorCode.IssuerNotEntitled).toBe(-31020);
+    expect(ErrorCode.GroupNotFound).toBe(-31022);
+  });
+
+  it("-31021 is reserved: a member that names it and nothing that uses it", () => {
+    // The one ErrorCode member at -31021 is Reserved; the spec table marks it
+    // "(reserved) — not assigned; an implementation MUST NOT use it for
+    // another meaning" (Core 3.8, spec #91, the PR #65 item of #63).
+    expect(ErrorCode.Reserved).toBe(-31021);
+    const members = Object.entries(ErrorCode).filter(([, code]) => code === -31021);
+    expect(members.map(([name]) => name)).toEqual(["Reserved"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The vectors this suite consumes are the December 2026 triage set: the
+// spec PRs #97-#102 (merged 2026-12-09/10, rev cd8b5960197c93a3765c16f26728fde7b4fdb6b8
+// at the time of this change) added or reshaped the vectors below, and a
+// checkout older than the triage fails here rather than passing silently.
+// ---------------------------------------------------------------------------
+
+describe("Conformance: the vectors are the December 2026 triage set", () => {
+  it("carries the vectors the triage added (spec PRs #97, #100, #102)", () => {
+    const errors = new Set(loadVectors("errors.json").map((v) => v.id));
+    expect(errors.has("error-deliver-to-orchestrator-no-participant")).toBe(true); // #97: -31005, not -31008
+    expect(errors.has("error-deliver-to-orchestrator-no-recipient")).toBe(true); // #97: the -31008 case
+    expect(errors.has("error-flow-start-id-in-use")).toBe(true); // #100: the reused flow_id
+    const flows = new Set(loadVectors("flow-lifecycle.json").map((v) => v.id));
+    expect(flows.has("flow-select-credentials-refused-selection-handle")).toBe(true); // #102: the removed member
+    expect(flows.has("flow-match-result-unknown-extension-member-refused")).toBe(true); // #30: the closed set
+  });
+
+  it("pins the deliver vectors' post-triage shape: -31005 carries {unsupported: messaging}", () => {
+    const v = loadVectors("errors.json").find((x) => x.id === "error-deliver-to-orchestrator-no-participant")!;
+    const error = (v.expected_error as { error: { code: number; data?: { unsupported?: string } } }).error;
+    expect(error.code).toBe(-31005);
+    expect(error.data?.unsupported).toBe("messaging");
   });
 });

@@ -419,6 +419,45 @@ export interface CredentialResponseEncryption {
 }
 
 /**
+ * The Credential Auxiliary Data types whose `to_wallet` entries carry a Secret
+ * Value (Auxiliary Data Section 7.1): an issuer that advertises one on a
+ * configuration delivers secret values to the wallet, so the credential
+ * response MUST travel encrypted. `hash_commitment` is the one type the
+ * auxiliary-data v0.1 registry defines (its Section 4.1, the opening the
+ * engine never handles itself); a type added to the registry later is added
+ * here.
+ */
+export const SECRET_VALUE_AUXILIARY_TYPES: readonly string[] = Object.freeze(["hash_commitment"]);
+
+/**
+ * Computes the `required` member of the `credential_response_encryption` a
+ * generate_proof sign request carries (profile Section 3.1.5.1, spec #32):
+ * `true` when the issuer requires encryption (the `required` flag of the
+ * issuer's own `credential_response_encryption` metadata), or when the
+ * configuration's `auxiliary_data_supported.to_wallet` lists a type whose
+ * entries carry a Secret Value (Auxiliary Data Section 7.1 — a `to_wallet`
+ * entry whose `type` is one of {@link SECRET_VALUE_AUXILIARY_TYPES});
+ * otherwise `false`, and the client MAY decline the key.
+ *
+ * `toWallet` is the `to_wallet` array of the configuration's
+ * `auxiliary_data_supported` advertisement, verbatim; each entry is an
+ * auxiliary-data type object with at least a `type` member. An entry that is
+ * not an object, or carries no string `type`, is not evidence of a Secret
+ * Value: `required` stays as the issuer flag alone. Mirrors go-wmp
+ * `openid4x.CredentialResponseEncryptionRequired`.
+ */
+export function credentialResponseEncryptionRequired(issuerRequires: boolean, toWallet: unknown): boolean {
+  if (issuerRequires) return true;
+  if (!Array.isArray(toWallet)) return false;
+  for (const entry of toWallet) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const type = (entry as Record<string, unknown>).type;
+    if (typeof type === "string" && SECRET_VALUE_AUXILIARY_TYPES.includes(type)) return true;
+  }
+  return false;
+}
+
+/**
  * Params of a `sign` flow.start the wallet answers (Core Section 6, profile
  * Sections 3.1.5, 3.2.5 and 7). Mirrors go-wmp openid4x.SignSubFlowParams
  * member for member; members a peer sends that are not listed here are kept
