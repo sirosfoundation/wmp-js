@@ -6,7 +6,6 @@
 
 import { sha256, sha384, sha512 } from "@noble/hashes/sha2.js";
 import { CompletionResultError, validVpToken, validateCompletionResult } from "./completion.js";
-import { isSelectionHandle } from "./consent.js";
 import { unsupportedError } from "./errors.js";
 import { WMPError } from "./jsonrpc.js";
 import { ErrorCode, Method, VERSION, type Capabilities, type Metadata } from "./types.js";
@@ -195,10 +194,15 @@ function isObj(v: unknown): v is Record<string, unknown> {
 /**
  * Validates the `params` of a `sign` flow.start and returns them (a shallow
  * copy that keeps members this library does not model). Throws a WMPError:
- * -32602 for a malformed member, an unknown action or the old
- * `credentials_to_include` shape; -31005 {"unsupported":"transaction_data"}
- * for an entry that lacks `raw` (the wallet cannot bind to it and MUST refuse,
- * profile 3.2.5). Error data names members, never values.
+ * -32602 for a malformed member or an unknown action; -31005
+ * {"unsupported":"transaction_data"} for an entry that lacks `raw` (the wallet
+ * cannot bind to it and MUST refuse, profile 3.2.5). Error data names members,
+ * never values.
+ *
+ * A sign_presentation carries no selection of its own (profile 3.2.5 after
+ * spec #102): the params have no `credentials_to_include` or
+ * `selection_handle`, and members with those names a peer still sends are
+ * kept with the rest of the unmodelled members, never interpreted.
  */
 export function parseSignSubFlowParams(raw: unknown): SignSubFlowParams {
   if (!isObj(raw)) throw invalidParams("params is not an object");
@@ -218,7 +222,6 @@ export function parseSignSubFlowParams(raw: unknown): SignSubFlowParams {
     throw invalidParams(`count is not an integer from 1 to ${MAX_PROOF_COUNT}`);
   }
   if (p.deferred !== undefined && typeof p.deferred !== "boolean") throw invalidParams("deferred is not a boolean");
-  if (p.selection_handle !== undefined && !isSelectionHandle(p.selection_handle)) throw invalidParams("selection_handle is malformed");
   if (p.credential_response_encryption !== undefined) {
     const c = p.credential_response_encryption;
     if (!isObj(c) || typeof c.alg !== "string" || typeof c.enc !== "string" || (c.required !== undefined && typeof c.required !== "boolean")) {
@@ -227,12 +230,6 @@ export function parseSignSubFlowParams(raw: unknown): SignSubFlowParams {
   }
   if (p.auxiliary_data_to_issuer !== undefined && (!Array.isArray(p.auxiliary_data_to_issuer) || !p.auxiliary_data_to_issuer.every(isObj))) {
     throw invalidParams("auxiliary_data_to_issuer is not an array of objects");
-  }
-  if (p.credentials_to_include !== undefined) {
-    const c = p.credentials_to_include;
-    if (!Array.isArray(c) || !c.every((e) => isObj(e) && Object.keys(e).length === 1 && typeof e.credential_query_id === "string" && e.credential_query_id !== "")) {
-      throw invalidParams("credentials_to_include is not an array of {credential_query_id}");
-    }
   }
   if (p.action === "sign_presentation" && (typeof p.nonce !== "string" || typeof p.audience !== "string")) {
     throw invalidParams("sign_presentation needs nonce and audience");
@@ -487,11 +484,14 @@ export interface MatchStartParams {
   verified_request?: Record<string, unknown>;
 }
 
-/** The result of a match: the closed set of profile 3.3.2. */
+/**
+ * The result of a match: the closed set of three members of profile 3.3.2
+ * (the `selection_handle` of earlier drafts is gone; spec #102). A result
+ * that carries it is refused by `validateMatchResult`.
+ */
 export interface MatchResult {
   satisfiable: boolean;
   satisfiable_query_ids?: string[];
-  selection_handle?: string;
   code?: "no_match" | "insufficient" | "error";
 }
 

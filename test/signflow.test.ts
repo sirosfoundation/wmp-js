@@ -113,14 +113,23 @@ describe("checkTransactionDataEntry", () => {
 
 describe("parseSignSubFlowParams", () => {
   it("accepts the documented shapes and keeps unknown members", () => {
-    const p = parseSignSubFlowParams(sign({ response_mode: "direct_post", credentials_to_include: [{ credential_query_id: "pay" }], selection_handle: H, transaction_data: [entry()], future_member: { a: 1 } }));
+    const p = parseSignSubFlowParams(sign({ response_mode: "direct_post", transaction_data: [entry()], future_member: { a: 1 } }));
     expect(p.future_member).toEqual({ a: 1 });
     expect(p.transaction_data).toHaveLength(1);
     expect(() => parseSignSubFlowParams({ action: "generate_proof", audience: "x", credential_response_encryption: { alg: "ECDH-ES", enc: "A256GCM", required: true } })).not.toThrow();
     expect(() => parseSignSubFlowParams({ action: "decrypt_credential_response", parent_flow_id: "p", jwe: "a.b.c.d.e", deferred: false })).not.toThrow();
   });
 
-  it("refuses unknown action, malformed members, the old credentials_to_include shape", () => {
+  it("keeps the selection members spec #102 removed, uninterpreted, like any unknown member", () => {
+    // A sign_presentation carries no selection (profile 3.2.5): the type has no
+    // fields for them, and nothing an adapter does can put them on the wire —
+    // but a peer that still sends one is kept, never interpreted.
+    const p = parseSignSubFlowParams(sign({ credentials_to_include: [{ credential_query_id: "pay" }], selection_handle: H }));
+    expect(p.credentials_to_include).toEqual([{ credential_query_id: "pay" }]);
+    expect(p.selection_handle).toBe(H);
+  });
+
+  it("refuses unknown action and malformed members", () => {
     const cases: [string, unknown][] = [
       ["not object", []],
       ["no action", {}],
@@ -132,9 +141,6 @@ describe("parseSignSubFlowParams", () => {
       ["count too big", { action: "generate_proof", count: 257 }],
       ["count float", { action: "generate_proof", count: 1.5 }],
       ["deferred string", { action: "decrypt_credential_response", deferred: "no" }],
-      ["bad handle", sign({ selection_handle: "x" })],
-      ["old credentials_to_include", sign({ credentials_to_include: [{ credential_id: "c", credential_query_id: "pay", disclosed_claims: ["a"] }] })],
-      ["credentials_to_include id only", sign({ credentials_to_include: [{ credential_id: "c" }] })],
       ["sign_presentation without nonce", { action: "sign_presentation", audience: "a" }],
       ["cre bad", { action: "generate_proof", credential_response_encryption: { alg: 1 } }],
       ["aux not objects", { action: "generate_proof", auxiliary_data_to_issuer: ["x"] }],
@@ -362,13 +368,13 @@ describe("OpenID4xProfile as match responder", () => {
       oid4vp: { supported_response_modes: [], supported_formats: [] },
       onMatch: (p) => {
         expect(p.dcql_query).toEqual(q);
-        return { satisfiable: true, satisfiable_query_ids: ["pid"], selection_handle: H };
+        return { satisfiable: true, satisfiable_query_ids: ["pid"] };
       },
     });
     t.receive(start("match", "flow-vp-1-match", { parent_flow_id: "flow-vp-1", dcql_query: q }));
     await settle();
     expect((t.sent[0] as Response).result).toMatchObject({ flow_type: "match" });
-    expect(t.sent[1]).toMatchObject({ method: "wmp.flow.complete", params: { flow_id: "flow-vp-1-match", result: { satisfiable: true, satisfiable_query_ids: ["pid"], selection_handle: H } } });
+    expect(t.sent[1]).toMatchObject({ method: "wmp.flow.complete", params: { flow_id: "flow-vp-1-match", result: { satisfiable: true, satisfiable_query_ids: ["pid"] } } });
   });
 
   it("never sends credential data: a result with extra members becomes satisfiable=false, code error", async () => {
@@ -783,11 +789,11 @@ describe("sparse arrays are not selections (round 4)", () => {
     const { validateSelectCredentialsParams, buildSelectCredentials, ActionParamsError } = await import("../src/consent.js");
     // eslint-disable-next-line no-sparse-arrays
     expect(() => validateSelectCredentialsParams({ consent: true, selections: new Array(1) })).toThrow(ActionParamsError);
-    const holey: unknown[] = [{ query_id: "pid", selection_handle: H }];
-    holey[2] = { query_id: "mdl", selection_handle: H }; // index 1 is a hole
+    const holey: unknown[] = [{ query_id: "pid" }];
+    holey[2] = { query_id: "mdl" }; // index 1 is a hole
     expect(() => validateSelectCredentialsParams({ consent: true, selections: holey })).toThrow(ActionParamsError);
-    expect(() => buildSelectCredentials({ consent: true, queryIds: new Array(1), selectionHandle: H })).toThrow(ActionParamsError);
-    expect(() => buildSelectCredentials({ consent: true, queryIds: ["pid"], selectionHandle: H })).not.toThrow();
+    expect(() => buildSelectCredentials({ consent: true, queryIds: new Array(1) })).toThrow(ActionParamsError);
+    expect(() => buildSelectCredentials({ consent: true, queryIds: ["pid"] })).not.toThrow();
   });
 });
 
@@ -1073,9 +1079,10 @@ describe("select_credentials is refused before any handler sees it (round 9)", (
   it("a member outside the closed set is refused: -32602 without data, a terminal -32602, the handler never called", async () => {
     for (const bad of [
       { consent: true, selections: [{ credential_id: "SECRET-CRED", disclosed_claims: ["family_name"] }] },
-      { consent: true, selections: [{ query_id: "pid", selection_handle: H, vct: "urn:eudi:pid:1" }] },
-      { consent: true, selections: [{ query_id: "pid", selection_handle: H }], credentials: [] },
-      { consent: false, selections: [{ query_id: "pid", selection_handle: H }] },
+      { consent: true, selections: [{ query_id: "pid", selection_handle: H }] }, // the member spec #102 removed
+      { consent: true, selections: [{ query_id: "pid", vct: "urn:eudi:pid:1" }] },
+      { consent: true, selections: [{ query_id: "pid" }], credentials: [] },
+      { consent: false, selections: [{ query_id: "pid" }] },
       { consent: "yes" },
     ]) {
       const { t, onFlowAction } = await orchestrator();
@@ -1093,7 +1100,7 @@ describe("select_credentials is refused before any handler sees it (round 9)", (
 
   it("an action for a flow the refusal already ended is refused too, never reaching the handler", async () => {
     const { t, onFlowAction } = await orchestrator();
-    t.receive(action("a1", { consent: true, selections: [{ query_id: "pid", selection_handle: H, vct: "x" }] }));
+    t.receive(action("a1", { consent: true, selections: [{ query_id: "pid", vct: "x" }] }));
     await settle(40);
     t.sent.length = 0;
     t.receive(action("a2", { consent: true, selections: [{ credential_id: "SECRET-CRED" }] }));
@@ -1104,7 +1111,7 @@ describe("select_credentials is refused before any handler sees it (round 9)", (
 
   it("a conforming action reaches the handler; the flow stays active", async () => {
     const { t, onFlowAction } = await orchestrator();
-    t.receive(action("a1", { consent: true, selections: [{ query_id: "pid", selection_handle: H }] }));
+    t.receive(action("a1", { consent: true, selections: [{ query_id: "pid" }] }));
     await settle(40);
     expect(onFlowAction).toHaveBeenCalledTimes(1);
     expect((t.sent.find((m) => (m as { id?: string }).id === "a1") as Response).error).toBeUndefined();

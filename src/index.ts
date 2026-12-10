@@ -194,7 +194,6 @@ export type {
   SelectionAction,
   ConsentAction,
   CredentialSelection,
-  CredentialToInclude,
   CredentialResponseEncryption,
   TransactionData,
   FlowStartHandler,
@@ -232,8 +231,6 @@ export {
   ActionParamsError,
   validateSelectCredentialsParams,
   buildSelectCredentials,
-  newSelectionHandle,
-  isSelectionHandle,
   isQueryId,
 } from "./consent.js";
 export type { SelectCredentialsContext } from "./consent.js";
