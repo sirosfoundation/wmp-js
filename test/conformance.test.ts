@@ -10,7 +10,7 @@
  * - Expected response structure is well-formed
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { isRequest, isResponse } from "../src/jsonrpc.js";
@@ -622,6 +622,7 @@ describe("Conformance: the vectors are the December 2026 triage set", () => {
     expect(errors.has("error-deliver-to-orchestrator-no-participant")).toBe(true); // #97: -31005, not -31008
     expect(errors.has("error-deliver-to-orchestrator-no-recipient")).toBe(true); // #97: the -31008 case
     expect(errors.has("error-flow-start-id-in-use")).toBe(true); // #100: the reused flow_id
+    expect(errors.has("error-deliver-sender-not-principal")).toBe(true); // #100: the sender rule
     const flows = new Set(loadVectors("flow-lifecycle.json").map((v) => v.id));
     expect(flows.has("flow-select-credentials-refused-selection-handle")).toBe(true); // #102: the removed member
     expect(flows.has("flow-match-result-unknown-extension-member-refused")).toBe(true); // #30: the closed set
@@ -632,5 +633,97 @@ describe("Conformance: the vectors are the December 2026 triage set", () => {
     const error = (v.expected_error as { error: { code: number; data?: { unsupported?: string } } }).error;
     expect(error.code).toBe(-31005);
     expect(error.data?.unsupported).toBe("messaging");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The sender/flows vectors of errors.json (WMP Core Sections 5.1 and 6.2,
+// spec #74 and #83, wmp PR #100) — executed against a Peer that serves the
+// session each vector describes, exactly as go-wmp's
+// TestSessionServiceSenderAndFlowIDVectors runs them:
+//
+//   - a deliver whose wmp.sender is not the participant identifier of the
+//     principal the session is bound to is refused -31002 and neither
+//     stored nor forwarded;
+//   - a wmp.flow.start whose flow_id was already used in the session, live
+//     or ended, is refused -31006 {"reason": "flow_id_in_use",
+//     "retryable": false} and the flow that holds the id is untouched.
+// ---------------------------------------------------------------------------
+
+describe("Conformance: the sender and flow-id vectors of Core 5.1/6.2 (spec #74/#83)", () => {
+  const settle = () => new Promise((r) => setTimeout(r, 10));
+  const ALICE = "x509:san:dns:alice.example.com";
+  const BOB = "x509:san:dns:bob.example.com";
+
+  /**
+   * A responder serving the session the vector's notes describe (Core
+   * 8.7.1): the principal it is bound to is alice — the create's sender —
+   * and bob is its other participant; messaging is negotiated.
+   */
+  async function serveVectorSession(v: TestVector) {
+    const sid = ((v.input as { params?: { wmp?: { session_id?: string } } }).params?.wmp?.session_id) ?? "ses-a1b2c3d4";
+    const t = new MockTransport();
+    const peer = new Peer(t, {
+      handler: {
+        onSessionCreate: async () => ({ wmp: { version: "0.1", session_id: sid }, capabilities: { messaging: { max_size: 65536 }, flows: {} }, security: { mode: "tls" } }),
+        onMessageDeliver: vi.fn(),
+        onFlowStart: vi.fn(async (p: { wmp: unknown; flow_id: string; flow_type: string }) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type })),
+      },
+    });
+    return { t, peer, sid };
+  }
+
+  const senderVector = () => loadVectors("errors.json").find((x) => x.id === "error-deliver-sender-not-principal")!;
+  const flowIdVector = () => loadVectors("errors.json").find((x) => x.id === "error-flow-start-id-in-use")!;
+
+  it("finds both vectors", () => {
+    expect(senderVector()).toBeDefined();
+    expect(flowIdVector()).toBeDefined();
+  });
+
+  it("error-deliver-sender-not-principal: the Peer answers the vector's -31002 exactly", async () => {
+    const v = senderVector();
+    const { t } = await serveVectorSession(v);
+    // The create binds the session to alice (the sender) with bob as its
+    // other participant — the record the vector's notes describe.
+    t.receive({
+      jsonrpc: "2.0",
+      id: "c",
+      method: "wmp.session.create",
+      params: { wmp: { version: "0.1", sender: ALICE }, participants: [BOB], security: { mode: "tls" } },
+    });
+    await settle();
+    t.receive(v.input as never);
+    await settle();
+    const resp = t.sent.at(-1) as unknown as { error: unknown };
+    expect(resp.error).toEqual((v.expected_error as { error: unknown }).error);
+  });
+
+  it("error-flow-start-id-in-use: the Peer answers -31006 flow_id_in_use and touches nothing", async () => {
+    const v = flowIdVector();
+    const { t, peer } = await serveVectorSession(v);
+    t.receive({
+      jsonrpc: "2.0",
+      id: "c",
+      method: "wmp.session.create",
+      params: { wmp: { version: "0.1", sender: ALICE }, participants: [BOB], security: { mode: "tls" } },
+    });
+    await settle();
+    const starts = vi.fn(async (p: { wmp: unknown; flow_id: string; flow_type: string }) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }));
+    (peer as unknown as { handler: Record<string, unknown> }).handler.onFlowStart = starts;
+    // flow-1 is live in the session (the vector's notes): a first start
+    // under the id succeeds, and the vector's start is its duplicate.
+    t.receive({
+      jsonrpc: "2.0",
+      id: "flow-1-first",
+      method: "wmp.flow.start",
+      params: { wmp: { version: "0.1", session_id: "ses-a1b2c3d4", sender: ALICE }, flow_type: "oid4vp", flow_id: "flow-1" },
+    });
+    await settle();
+    t.receive(v.input as never);
+    await settle();
+    const resp = t.sent.at(-1) as unknown as { error: unknown };
+    expect(resp.error).toEqual((v.expected_error as { error: unknown }).error);
+    expect(starts).toHaveBeenCalledTimes(1); // the refused restart never reached the handler
   });
 });

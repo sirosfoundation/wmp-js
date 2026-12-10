@@ -110,11 +110,15 @@ export {
   MLSProfile,
   mlsMethods,
   keyPackagesResolveResult,
+  keyPackageRef,
+  newKeyPackageEntry,
+  validateKeyPackages,
   NoopMLSHandler,
   NoopMLSProvider,
 } from "./mls.js";
 export { TsMlsProvider } from "./mls-provider.js";
 export type { TsMlsProviderOptions } from "./mls-provider.js";
+export type { GroupDirectory } from "./mls.js";
 export type {
   MLSMethodName,
   GroupCreateParams,

@@ -28,7 +28,14 @@ export const InvitationPurpose = {
 export interface Invitation {
   /** Inviter's wallet provider identifier (domain-based, discoverable). */
   provider: string;
-  /** Inviter's participant identifier (may be non-discoverable, e.g. did:key). */
+  /**
+   * Inviter's participant identifier (may be non-discoverable, e.g.
+   * did:key). Write the participant identifier the principal asserts — the
+   * value `wmp.sender` carries (Core §7.4), which is the identity that
+   * appears as the sender in subsequent WMP messages — never an internal
+   * key such as a tenant and subject pair (wmp-invitation §2.1, wmp PR
+   * #100).
+   */
   sender: string;
   /** Unique, cryptographically random nonce (at least 128 bits). */
   nonce: string;

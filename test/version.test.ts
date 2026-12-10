@@ -164,7 +164,7 @@ function flowStart(type: string) {
     jsonrpc: "2.0" as const,
     id: "f1",
     method: "wmp.flow.start",
-    params: { wmp: { version: "0.1" }, flow_type: type, flow_id: "flow-1", params: {} },
+    params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: type, flow_id: "flow-1", params: {} },
   };
 }
 
@@ -199,7 +199,7 @@ describe("capability gating on FlowHandler", () => {
     const t = new MockTransport();
     const onVCIStart = vi.fn(async (p: { wmp: unknown; flow_id: string; flow_type: string }) => ({ wmp: p.wmp as never, flow_id: p.flow_id, flow_type: p.flow_type }));
     const peer = new Peer(t, {
-      handler: caps === undefined ? {} : { onSessionCreate: async () => ({ wmp: { version: "", session_id: "s" }, capabilities: caps, security: { mode: "tls" } }) },
+      handler: caps === undefined ? {} : { onSessionCreate: async () => ({ wmp: { version: "", session_id: "ses-1" }, capabilities: caps, security: { mode: "tls" } }) },
     });
     peer.use(new OpenID4xProfile({ oid4vci: { supported_grants: [], supported_formats: [] }, onVCIStart }));
     if (caps !== undefined) {
@@ -332,7 +332,7 @@ describe("negotiated state follows the session", () => {
     t.receive(create("c2"));
     await settle();
     t.sent.length = 0;
-    t.receive(flow());
+    t.receive(flow("ses-2")); // names the new session: its grant is what it got
     await settle();
     expect((t.sent[0] as Response).error?.code).toBe(-31005);
     expect(onVCIStart).not.toHaveBeenCalled();
@@ -435,7 +435,7 @@ describe("negotiated state follows the session", () => {
     const { t, onVCIStart } = responderPeer({
       onSessionResume: async () => ({ wmp: { version: "", session_id: "ses-1" }, resumed: true, missed_messages: 0, capabilities: { oid4vci: {} }, security: { mode: "tls" } }),
     });
-    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1" }, session_id: "ses-1", resumption_token: "t" } });
+    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1", session_id: "ses-1" }, session_id: "ses-1", resumption_token: "t" } });
     await settle();
     t.sent.length = 0;
     t.receive(flow("ses-1"));
@@ -540,7 +540,7 @@ describe("session lifecycle and the capability cache (round 2)", () => {
     const onVCIStart = vi.fn(async (p: { wmp: unknown; flow_id: string; flow_type: string }) => ({ wmp: p.wmp as never, flow_id: p.flow_id, flow_type: p.flow_type }));
     return { profile: new OpenID4xProfile({ oid4vci: { supported_grants: [], supported_formats: [] }, onVCIStart }), onVCIStart };
   };
-  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1" }, security: { mode: "tls" } } });
+  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1", session_id: "ses-1" }, security: { mode: "tls" } } });
   const startVci = (sid?: string) => ({
     jsonrpc: "2.0" as const,
     id: "f",
@@ -569,7 +569,9 @@ describe("session lifecycle and the capability cache (round 2)", () => {
     t.receive({ jsonrpc: "2.0", id: updId, result: { wmp: { version: "0.1" }, capabilities: { oid4vci: {} }, security: { mode: "tls" } } });
     await upd;
     t.sent.length = 0;
-    t.receive(startVci());
+    // The request names the closed session: its grant is gone, and the
+    // late capability answer did not recreate it (fail closed, -31005).
+    t.receive(startVci("ses-1"));
     await settle();
     expect((t.sent[0] as Response).error?.code).toBe(-31005);
     expect(onVCIStart).not.toHaveBeenCalled();
@@ -679,7 +681,9 @@ describe("session lifecycle and the capability cache (round 2)", () => {
     t.receive({ jsonrpc: "2.0", id: (t.sent[0] as { id: string }).id, result: { wmp: { version: "0.1", session_id: "ses-2" }, resumed: true, missed_messages: 0, security: { mode: "tls" } } });
     await p;
     t.sent.length = 0;
-    t.receive(startVci()); // names no session: the cache decides
+    // The request names the new session: the old session's grant does not
+    // follow the switch (fail closed, -31005).
+    t.receive(startVci("ses-2"));
     await settle();
     expect((t.sent[0] as Response).error?.code).toBe(-31005);
     expect(onVCIStart).not.toHaveBeenCalled();
@@ -711,11 +715,12 @@ describe("session lifecycle and the capability cache (round 2)", () => {
     peer.use(v.profile);
     t.receive(mkCreate("c"));
     await settle();
-    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1" }, session_id: "ses-2", resumption_token: "x" } });
+    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1", session_id: "ses-1" }, session_id: "ses-2", resumption_token: "x" } });
     await settle();
     expect(n).toBe(1);
     t.sent.length = 0;
-    t.receive(startVci());
+    // The request names the resumed session: the old grant does not follow it.
+    t.receive(startVci("ses-2"));
     await settle();
     expect((t.sent[0] as Response).error?.code).toBe(-31005);
   });
@@ -735,12 +740,12 @@ describe("session lifecycle and the capability cache (round 2)", () => {
     peer.use(vci().profile);
     t.receive(mkCreate("c"));
     await settle();
-    t.receive({ jsonrpc: "2.0", id: "m", method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "match", flow_id: "m1", params: { dcql_query: { credentials: [{ id: "pid" }] } } } });
+    t.receive({ jsonrpc: "2.0", id: "m", method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "match", flow_id: "m1", params: { dcql_query: { credentials: [{ id: "pid" }] } } } });
     await settle();
-    t.receive({ jsonrpc: "2.0", id: "d", method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "oid4vci", flow_id: "m1", params: {} } }); // denied: oid4vci not negotiated
+    t.receive({ jsonrpc: "2.0", id: "d", method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "oid4vci", flow_id: "m1", params: {} } }); // denied: oid4vci not negotiated
     await settle();
     expect((t.sent.at(-1) as Response).error?.code).toBe(-31005);
-    t.receive({ jsonrpc: "2.0", method: "wmp.flow.complete", params: { wmp: { version: "0.1" }, flow_id: "m1", result: { satisfiable: true, claims: { name: "secret" } } } });
+    t.receive({ jsonrpc: "2.0", method: "wmp.flow.complete", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: "m1", result: { satisfiable: true, claims: { name: "secret" } } } });
     await settle();
     expect(onFlowComplete).not.toHaveBeenCalled(); // still held to the match set
     expect(onFlowError).toHaveBeenCalledTimes(1);
@@ -769,7 +774,7 @@ describe("session lifecycle and the capability cache (round 2)", () => {
   it("a responder resume records the session identity", async () => {
     const t = new MockTransport();
     const peer = new Peer(t, { handler: { onSessionResume: async () => ({ wmp: { version: "", session_id: "ses-7" }, resumed: true, missed_messages: 0, security: { mode: "tls" } }) } });
-    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1" }, session_id: "ses-7", resumption_token: "x" } });
+    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1", session_id: "ses-1" }, session_id: "ses-7", resumption_token: "x" } });
     await settle();
     expect(peer.session).toBe("ses-7");
   });
@@ -809,7 +814,7 @@ describe("capability and session races (round 3)", () => {
     method: "wmp.flow.start",
     params: { wmp: { version: "0.1", ...(sid ? { session_id: sid } : {}) }, flow_type: "oid4vci", flow_id: "flow-1", params: {} },
   });
-  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1" }, security: { mode: "tls" } } });
+  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1", session_id: "ses-1" }, security: { mode: "tls" } } });
   const client = async (caps: Record<string, unknown>, sid = "ses-1") => {
     const t = new MockTransport();
     const lost: Error[] = [];
@@ -952,7 +957,9 @@ describe("capability and session races (round 3)", () => {
     t.sent.length = 0;
     t.receive(startVci());
     await settle();
-    expect((t.sent[0] as Response).error?.code).toBe(-31005);
+    // A request that names no session is not run at all (Core 3.2, spec #80):
+    // -32602 — the grantless session admits nothing either way.
+    expect((t.sent[0] as Response).error?.code).toBe(-32602);
     expect(v.onVCIStart).not.toHaveBeenCalled();
   });
 
@@ -1003,7 +1010,7 @@ describe("capability and session races (round 3)", () => {
     });
     const v = vci();
     peer.use(v.profile);
-    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1" }, session_id: "ses-old", resumption_token: "x" } });
+    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1", session_id: "ses-1" }, session_id: "ses-old", resumption_token: "x" } });
     await settle();
     t.receive(mkCreate("c")); // the peer now serves another session
     await settle();
@@ -1041,7 +1048,7 @@ describe("capability and session races (round 3)", () => {
     const peer = new Peer(t, { handler: { onSessionResume: async () => ({ wmp: { version: "", session_id: "ses-9" }, resumed: false, missed_messages: 0, capabilities: { oid4vci: {} }, security: { mode: "tls" } }) } });
     const v = vci();
     peer.use(v.profile);
-    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1" }, session_id: "ses-9", resumption_token: "x" } });
+    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1", session_id: "ses-1" }, session_id: "ses-9", resumption_token: "x" } });
     await settle();
     expect(peer.session).toBeUndefined();
     t.sent.length = 0;
@@ -1088,7 +1095,7 @@ describe("session identity details (round 4)", () => {
     method: "wmp.flow.start",
     params: { wmp: { version: "0.1", ...(sid ? { session_id: sid } : {}) }, flow_type: "oid4vci", flow_id: "flow-1", params: {} },
   });
-  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1" }, security: { mode: "tls" } } });
+  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1", session_id: "ses-1" }, security: { mode: "tls" } } });
 
   it("the cached grant is a copy: mutating the object the handler returned changes nothing", async () => {
     const granted: Record<string, unknown> = { oid4vci: {} };
@@ -1187,7 +1194,7 @@ describe("session identity details (round 4)", () => {
     });
     t.receive(mkCreate("c"));
     await settle();
-    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1" }, session_id: "ses-2", resumption_token: "x" } });
+    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1", session_id: "ses-1" }, session_id: "ses-2", resumption_token: "x" } });
     await settle();
     expect(bound).toEqual(["ses-1", "ses-2"]);
   });
@@ -1225,13 +1232,13 @@ describe("session identity details (round 4)", () => {
     });
     t.receive(mkCreate("c"));
     await settle();
-    t.receive({ jsonrpc: "2.0", id: "sf", method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: "f", params: {} } }); // a flow this peer knows
+    t.receive({ jsonrpc: "2.0", id: "sf", method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: "f", params: {} } }); // a flow this peer knows
     await settle();
-    const done = { jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1" }, flow_id: "f", result: { credentials: [] } } };
+    const done = { jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: "f", result: { credentials: [] } } };
     t.receive(done);
     await settle();
     const resume = async (id: string) => {
-      t.receive({ jsonrpc: "2.0", id, method: "wmp.session.resume", params: { wmp: { version: "0.1" }, session_id: target, resumption_token: "x" } });
+      t.receive({ jsonrpc: "2.0", id, method: "wmp.session.resume", params: { wmp: { version: "0.1", session_id: "ses-1" }, session_id: target, resumption_token: "x" } });
       await settle();
     };
     await resume("r1"); // the same session
@@ -1255,7 +1262,7 @@ describe("session identity details (round 4)", () => {
     await created;
     peer.startFlow("sign", "f", {}).catch(() => {}); // a flow this peer knows
     await settle();
-    const done = { jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1" }, flow_id: "f", result: { credentials: [] } } };
+    const done = { jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: "f", result: { credentials: [] } } };
     t.receive(done);
     await settle();
     const resumeTo = async (sid: string) => {
@@ -1286,7 +1293,7 @@ describe("session establishment edge cases (round 8)", () => {
     method: "wmp.flow.start",
     params: { wmp: { version: "0.1", ...(sid !== undefined ? { session_id: sid } : {}) }, flow_type: "oid4vci", flow_id: "flow-1", params: {}, ...extra },
   });
-  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1" }, security: { mode: "tls" } } });
+  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1", session_id: "ses-1" }, security: { mode: "tls" } } });
   const codeOf = (m: unknown) => (m as Response).error?.code;
 
   it("a slow incoming create refused as superseded does not overwrite, and answers with an error", async () => {
@@ -1380,7 +1387,7 @@ describe("session establishment edge cases (round 8)", () => {
         },
       },
     });
-    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1" }, session_id: "ses-old", resumption_token: "x" } });
+    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1", session_id: "ses-1" }, session_id: "ses-old", resumption_token: "x" } });
     await settle();
     t.receive(mkCreate("c")); // the session is replaced meanwhile
     await settle();
@@ -1399,19 +1406,25 @@ describe("session establishment edge cases (round 8)", () => {
     peer.use(v.profile);
     t.receive(mkCreate("c"));
     await settle();
-    for (const bad of [null, 5, "", "ses-2", {}, false]) {
+    for (const bad of [null, 5, "", {}, false]) {
       t.sent.length = 0;
       t.receive(startVci(bad));
       await settle();
-      expect(codeOf(t.sent[0]), JSON.stringify(bad)).toBe(-31005);
+      // Not a session id at all: the request names no session and is not run
+      // (Core 3.2, spec #80) — the grant is never reached.
+      expect(codeOf(t.sent[0]), JSON.stringify(bad)).toBe(-32602);
     }
+    t.sent.length = 0;
+    t.receive(startVci("ses-2")); // a session id of the wrong value: run, fail closed
+    await settle();
+    expect(codeOf(t.sent[0])).toBe(-31005);
     expect(v.onVCIStart).not.toHaveBeenCalled();
     t.sent.length = 0;
     t.receive(startVci("ses-1"));
     await settle();
     expect((t.sent[0] as Response).error).toBeUndefined();
     t.sent.length = 0;
-    t.receive({ ...startVci(), id: "f2", params: { wmp: { version: "0.1" }, flow_type: "oid4vci", flow_id: "flow-2", params: {} } }); // an omitted id is allowed
+    t.receive({ ...startVci(), id: "f2", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "oid4vci", flow_id: "flow-2", params: {} } }); // an omitted id is allowed
     await settle();
     expect((t.sent[0] as Response).error).toBeUndefined();
   });
@@ -1464,7 +1477,7 @@ describe("session establishment edge cases (round 8)", () => {
     ];
     for (const p of bad) {
       t.sent.length = 0;
-      t.receive({ jsonrpc: "2.0", id: "s", method: "wmp.flow.start", params: { wmp: { version: "0.1" }, ...p } } as never);
+      t.receive({ jsonrpc: "2.0", id: "s", method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, ...p } } as never);
       await settle();
       expect((t.sent[0] as Response).error, JSON.stringify(p)).toMatchObject({ code: -32602, message: "Invalid params" });
     }
@@ -1500,7 +1513,7 @@ describe("session installation order, generic API, grant refresh (round 9)", () 
     method: "wmp.flow.start",
     params: { wmp: { version: "0.1", ...(sid ? { session_id: sid } : {}) }, flow_type: "oid4vci", flow_id: "flow-1", params: {} },
   });
-  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1" }, security: { mode: "tls" } } });
+  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1", session_id: "ses-1" }, security: { mode: "tls" } } });
   const createAnswer = (id: string, sid: string, token = "rt", caps: Record<string, unknown> = {}) => ({ jsonrpc: "2.0" as const, id, result: { wmp: { version: "0.1", session_id: sid }, capabilities: caps, security: { mode: "tls" }, resumption_token: token } });
 
   it("an outgoing create issued before an incoming create installed another session is stale, one issued after wins", async () => {
@@ -1531,7 +1544,7 @@ describe("session installation order, generic API, grant refresh (round 9)", () 
     out.catch(() => {});
     await settle();
     const outId = (t.sent[0] as { id: string }).id;
-    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1" }, session_id: "ses-r", resumption_token: "x" } });
+    t.receive({ jsonrpc: "2.0", id: "r", method: "wmp.session.resume", params: { wmp: { version: "0.1", session_id: "ses-1" }, session_id: "ses-r", resumption_token: "x" } });
     await settle();
     t.receive(createAnswer(outId, "ses-out"));
     await expect(out).rejects.toBeDefined();
@@ -1741,7 +1754,7 @@ describe("capability ordering, generic session edge cases, refresh queue (round 
     method: "wmp.flow.start",
     params: { wmp: { version: "0.1", ...(sid ? { session_id: sid } : {}) }, flow_type: "oid4vci", flow_id: "flow-1", params: {} },
   });
-  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1" }, security: { mode: "tls" } } });
+  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1", session_id: "ses-1" }, security: { mode: "tls" } } });
   const createAnswer = (id: string, sid: string, token?: string, caps: Record<string, unknown> = {}, version = "0.1") => ({ jsonrpc: "2.0" as const, id, result: { wmp: { version, session_id: sid }, capabilities: caps, security: { mode: "tls" }, ...(token ? { resumption_token: token } : {}) } });
   const capsList = (t: MockTransport) => t.sent.filter((m) => (m as { method?: string }).method === "wmp.capability.list") as { id: string }[];
 
@@ -1942,7 +1955,7 @@ describe("stale snapshots, refresh sources (round 11)", () => {
     method: "wmp.flow.start",
     params: { wmp: { version: "0.1", ...(sid ? { session_id: sid } : {}) }, flow_type: "oid4vci", flow_id: "flow-1", params: {} },
   });
-  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1" }, security: { mode: "tls" } } });
+  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1", session_id: "ses-1" }, security: { mode: "tls" } } });
   const createAnswer = (id: string, sid: string, caps: Record<string, unknown> = {}) => ({ jsonrpc: "2.0" as const, id, result: { wmp: { version: "0.1", session_id: sid }, capabilities: caps, security: { mode: "tls" }, resumption_token: "rt" } });
 
   it("a stale incoming snapshot that narrows is reconciled against the peer's own authority, restoring a newly granted capability", async () => {
@@ -2008,7 +2021,7 @@ describe("stale snapshots, refresh sources (round 11)", () => {
 });
 
 describe("grant refresh state is per lifecycle and per source", () => {
-  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1" }, security: { mode: "tls" } } });
+  const mkCreate = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1", session_id: "ses-1" }, security: { mode: "tls" } } });
   const createAnswer = (id: string, sid: string, caps: Record<string, unknown> = {}) => ({ jsonrpc: "2.0" as const, id, result: { wmp: { version: "0.1", session_id: sid }, capabilities: caps, security: { mode: "tls" }, resumption_token: "rt" } });
   const ok = (id: string, caps: Record<string, unknown>) => ({ jsonrpc: "2.0" as const, id, result: { wmp: { version: "0.1" }, capabilities: caps, security: { mode: "tls" } } });
   const outgoingLists = (t: MockTransport) => t.sent.filter((m) => (m as { method?: string }).method === "wmp.capability.list") as { id: string }[];
@@ -2166,8 +2179,8 @@ describe("session ordering and resume hygiene (round 12)", () => {
       },
     });
     void peer;
-    t.receive({ jsonrpc: "2.0", id: "a", method: "wmp.session.create", params: { wmp: { version: "0.1" }, security: { mode: "tls" } } });
-    t.receive({ jsonrpc: "2.0", id: "b", method: "wmp.session.create", params: { wmp: { version: "0.1" }, security: { mode: "tls" } } });
+    t.receive({ jsonrpc: "2.0", id: "a", method: "wmp.session.create", params: { wmp: { version: "0.1", session_id: "ses-1" }, security: { mode: "tls" } } });
+    t.receive({ jsonrpc: "2.0", id: "b", method: "wmp.session.create", params: { wmp: { version: "0.1", session_id: "ses-1" }, security: { mode: "tls" } } });
     await settle();
     gates[1]!(); // the later request finishes first
     await settle();
@@ -2226,7 +2239,7 @@ describe("session ordering and resume hygiene (round 12)", () => {
       },
       handler: { onSessionCreate: async (p: never) => ok((p as { tag: string }).tag === "slow" ? "ses-slow" : "ses-fast") as never },
     });
-    const c = (id: string, tag: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1" }, security: { mode: "tls" }, tag } });
+    const c = (id: string, tag: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1", session_id: "ses-1" }, security: { mode: "tls" }, tag } });
     t.receive(c("a", "slow"));
     t.receive(c("b", "fast"));
     await settle();

@@ -171,6 +171,31 @@ interface RequestTicket {
   notification: boolean;
 }
 
+/**
+ * The facts about a session a create or resume request and its result state
+ * (Core §4.1, §8.7.1): the participant identifier of the principal the
+ * session is bound to (the request's `wmp.sender`) and the session's
+ * participant set — the creator and the members its create named — for the
+ * deliver checks of §5.1; and the negotiated security mode, for the MLS
+ * refusals of §3.8.0. Members the request and result state none of stay
+ * absent, and a peer that knows none of them checks none of them (§4.4 is
+ * then the transport's posture).
+ */
+function sessionFacts(from?: { sender?: unknown; participants?: unknown; mode?: unknown }): { sender?: string; participants?: string[]; mode?: string } {
+  const sender = typeof from?.sender === "string" && from.sender !== "" ? from.sender : undefined;
+  const named = Array.isArray(from?.participants)
+    ? (from!.participants as unknown[]).filter((x): x is string => typeof x === "string" && x !== "")
+    : undefined;
+  const mode = typeof from?.mode === "string" && from.mode !== "" ? from.mode : undefined;
+  const out: { sender?: string; participants?: string[]; mode?: string } = {};
+  if (sender !== undefined) out.sender = sender;
+  if (named !== undefined || sender !== undefined) {
+    out.participants = [...(sender !== undefined ? [sender] : []), ...(named ?? [])];
+  }
+  if (mode !== undefined) out.mode = mode;
+  return out;
+}
+
 export class Peer implements PeerContext {
   private transport: Transport;
   private handler: Handler;
@@ -188,10 +213,21 @@ export class Peer implements PeerContext {
   private onSessionLost: PeerOptions["onSessionLost"];
   private supportedVersions: string[];
   /**
-   * Capabilities negotiated for a session, bound to that session's ID; undefined
-   * until known or after the session ends (gating then fails closed).
+   * What the session this peer serves or holds is: the capabilities negotiated
+   * for it, bound to that session's ID (undefined until known or after the
+   * session ends — gating then fails closed); the participant identifier of
+   * the principal it is bound to (the create's `wmp.sender`, Core §8.7.1) and
+   * its participant set (the creator and the members the create named), for
+   * the deliver checks of Core §5.1; and the security mode it negotiated,
+   * for the MLS refusals of Core §3.8.0.
    */
-  private negotiated?: { sessionId?: string; capabilities: Capabilities };
+  private negotiated?: {
+    sessionId?: string;
+    capabilities: Capabilities;
+    sender?: string;
+    participants?: string[];
+    mode?: string;
+  };
 
   /**
    * Revision of the cached grant: bumped whenever it changes. An operation that
@@ -255,10 +291,14 @@ export class Peer implements PeerContext {
   }
 
   /** A new session: what it granted replaces what the previous one did (nothing if it omits them). */
-  private beginSession(sessionId: unknown, capabilities: Capabilities | undefined): void {
+  private beginSession(
+    sessionId: unknown,
+    capabilities: Capabilities | undefined,
+    from?: { sender?: unknown; participants?: unknown; mode?: unknown },
+  ): void {
     this.lifecycle++;
     // A copy: the grant must not change when the caller's (or handler's) object does.
-    this.negotiated = { sessionId: Peer.usableId(sessionId), capabilities: { ...capabilities } };
+    this.negotiated = { sessionId: Peer.usableId(sessionId), capabilities: { ...capabilities }, ...sessionFacts(from) };
     this.capRev++;
     this.resetFlows(); // flow state of the old session does not carry over
   }
@@ -280,15 +320,24 @@ export class Peer implements PeerContext {
    * session is a replacement: its grant is what the result lists (nothing if
    * omitted), the lifecycle moves on and the old session's flow state is dropped.
    */
-  private resumeNegotiated(sessionId: unknown, capabilities: Capabilities | undefined, rev: number, source: "remote" | "local" = "remote"): void {
+  private resumeNegotiated(
+    sessionId: unknown,
+    capabilities: Capabilities | undefined,
+    rev: number,
+    source: "remote" | "local" = "remote",
+    from?: { sender?: unknown; participants?: unknown; mode?: unknown },
+  ): void {
     const id = Peer.usableId(sessionId);
     const n = this.negotiated;
     if (n?.sessionId !== undefined && n.sessionId === id) {
+      // The SAME session keeps what it is (its principal, its participant set,
+      // the mode a resume result re-states when it carries one).
+      if (from?.mode !== undefined && typeof from.mode === "string") n.mode = from.mode;
       if (capabilities !== undefined) this.applySnapshot(n, rev, capabilities, source);
       return;
     }
     this.lifecycle++;
-    this.negotiated = { sessionId: id, capabilities: { ...capabilities } };
+    this.negotiated = { sessionId: id, capabilities: { ...capabilities }, ...sessionFacts(from) };
     this.capRev++;
     this.resetFlows();
   }
@@ -642,7 +691,11 @@ export class Peer implements PeerContext {
     this.sessionId = newId;
     this.bindSessionToTransport(newId);
     this.negotiatedVersion = selected;
-    this.beginSession(newId, result.capabilities);
+    this.beginSession(newId, result.capabilities, {
+      sender: params?.wmp?.sender,
+      participants: params?.participants,
+      mode: result.security?.mode,
+    });
     // The new session's token, or none: the previous session's must not linger.
     this.resumptionToken = result.resumption_token || undefined;
     return result;
@@ -745,7 +798,10 @@ export class Peer implements PeerContext {
       this.resumptionToken = result.resumption_token;
     }
     if (switching) this.installedSeq = Math.max(this.installedSeq, this.sessionSeq); // creates issued before this are older
-    this.resumeNegotiated(resumedId ?? this.sessionId, result.capabilities, rev);
+    this.resumeNegotiated(resumedId ?? this.sessionId, result.capabilities, rev, "remote", {
+      sender: params.wmp?.sender,
+      mode: result.security?.mode,
+    });
     return result;
   }
 
@@ -977,12 +1033,87 @@ export class Peer implements PeerContext {
     }
   }
 
+  /**
+   * The requests that are not session-scoped, or that select their session or
+   * sessions by a method parameter (Core §3.2, transport §4.5, spec #80).
+   */
+  private static readonly SESSION_EXEMPT = new Set<string>([
+    Method.SessionCreate, // names no session: the server assigns it
+    Method.SessionResume, // params.session_id (Core 4.5.1)
+    "wmp.message.fetch", // the MLS fetch selects its sessions by params.sessions (MLS 5.4)
+    Method.RelayRegister, // sessionless (transport 6.5)
+  ]);
+
+  /** The core methods this Peer dispatches itself, all session-scoped (spec #80). */
+  private static readonly CORE_SESSION_SCOPED = new Set<string>([
+    Method.SessionClose,
+    Method.SessionAuthenticate,
+    Method.MessageDeliver,
+    Method.MessageAck,
+    Method.MessageStatus,
+    Method.MessagePoll,
+    Method.CapabilityUpdate,
+    Method.CapabilityList,
+    Method.FlowStart,
+    Method.FlowProgress,
+    Method.FlowAction,
+    Method.FlowComplete,
+    Method.FlowError,
+    Method.FlowCancel,
+    Method.Resolve,
+    Method.CredentialNotification,
+  ]);
+
+  /**
+   * Whether a session-scoped request names no session (Core §3.2, spec #80):
+   * the `wmp.session_id` member is a carrier on every binding. Exempt are the
+   * create, the resume, the MLS fetch and the sessionless relay.register; a
+   * method neither the core set nor a registered profile handler claims is
+   * not refused here (the -32601 answer below is the right one for it).
+   */
+  private requireSession(method: string, params: unknown): boolean {
+    if (Peer.SESSION_EXEMPT.has(method)) return false;
+    const sid = (params as { wmp?: { session_id?: unknown } } | undefined)?.wmp?.session_id;
+    if (typeof sid === "string" && sid !== "") return false;
+    if (!Peer.CORE_SESSION_SCOPED.has(method) && this.registry.getMethodHandler(method) === undefined) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * The session this peer serves, when the request names it and the peer can
+   * speak for it: `{ id, mode }` for the request's session and its negotiated
+   * security mode (Core §3.8.0's refusals need both), undefined when the peer
+   * serves none it can name.
+   */
+  private servedSession(params: unknown): { id?: string; mode?: string } | undefined {
+    const n = this.negotiated;
+    if (n === undefined || n.sessionId === undefined) return undefined;
+    const named = (params as { wmp?: { session_id?: unknown } } | undefined)?.wmp?.session_id;
+    return named === n.sessionId ? { id: n.sessionId, mode: n.mode } : undefined;
+  }
+
   private async dispatchMethod(
     method: string,
     params: unknown,
     after?: AfterResponse,
     ticket: RequestTicket = { seq: undefined, gen: this.lifecycle, rev: this.capRev, notification: false },
   ): Promise<unknown> {
+    // A session-scoped request names its session on every binding (Core 3.2,
+    // transport 4.5, spec #80): one that names none is refused with -32602
+    // and is not run — the responder never chooses a session for it, and a
+    // notification that names none is not run either (nothing is answered).
+    // Exempt exactly as the spec names them: the create (the server assigns
+    // its session), the resume (params.session_id), the MLS fetch
+    // (params.sessions) and the sessionless relay.register. A method this
+    // responder does not know is still answered -32601 below: the rule
+    // presumes a session-scoped method that exists.
+    if (this.requireSession(method, params)) {
+      if (ticket.notification) return undefined;
+      throw new WMPError(ErrorCode.InvalidParams, "Invalid params", { reason: "session id required" });
+    }
+
     // A repeat of a terminal message already processed (or refused): ignored.
     // Only checked here; a flow is marked once its message passed validation.
     if ((method === Method.FlowComplete || method === Method.FlowError) && isFlowIdEnvelope(params) && this.terminalSeen.has(params.flow_id)) {
@@ -1074,7 +1205,11 @@ export class Peer implements PeerContext {
             this.bindSessionToTransport(id);
             this.resumptionToken = undefined;
             this.installedSeq = Math.max(this.installedSeq, seq);
-            this.beginSession(id, result.capabilities);
+            this.beginSession(id, result.capabilities, {
+              sender: p?.wmp?.sender,
+              participants: p?.participants,
+              mode: result.security?.mode,
+            });
           }
           return result;
         }
@@ -1103,7 +1238,10 @@ export class Peer implements PeerContext {
                 this.sessionId = resumedId;
                 this.bindSessionToTransport(resumedId);
               }
-              this.resumeNegotiated(resumedId, result.capabilities, rev, "local");
+              this.resumeNegotiated(resumedId, result.capabilities, rev, "local", {
+                sender: p?.wmp?.sender,
+                mode: result.security?.mode,
+              });
             }
           }
           return result;
@@ -1151,6 +1289,36 @@ export class Peer implements PeerContext {
           }
           if (!this.handler.onMessageDeliver) {
             throw new WMPError(ErrorCode.ParticipantNotFound, "Participant not found");
+          }
+        }
+        // The sender and recipients rules of Core Section 5.1 (spec #74), for
+        // a session this peer serves and can name: `wmp.sender` — when the
+        // deliver carries one (Core 3.2 keeps it optional) — MUST equal the
+        // participant identifier of the principal the session is bound to
+        // (the create's wmp.sender, Section 8.7.1), or the deliver is
+        // refused -31002 and neither stored nor forwarded; and `to` holds
+        // participant identifiers — never session identifiers — each naming
+        // a participant of the session, or the WHOLE message is refused
+        // -31008 and no recipient receives it. Requests and notifications
+        // alike: a refused notification is dropped. A peer that knows
+        // neither the session's principal nor its participant set checks
+        // neither (Section 4.4 is then the transport's posture).
+        const served = this.negotiated;
+        if (
+          served !== undefined &&
+          served.sessionId !== undefined &&
+          p?.wmp?.session_id === served.sessionId
+        ) {
+          const sender = typeof p.wmp?.sender === "string" ? p.wmp.sender : "";
+          if (sender !== "" && served.sender !== undefined && sender !== served.sender) {
+            throw new WMPError(ErrorCode.NotAuthorized, "Not authorized");
+          }
+          if (served.participants !== undefined && Array.isArray(p.to)) {
+            for (const to of p.to as unknown[]) {
+              if (typeof to !== "string" || !served.participants.includes(to)) {
+                throw new WMPError(ErrorCode.ParticipantNotFound, "Participant not found");
+              }
+            }
           }
         }
         if (this.handler.onMessageDeliver) {
@@ -1352,7 +1520,13 @@ export class Peer implements PeerContext {
       // Custom method — delegate to profile MethodHandlers.
       default: {
         const mh = this.registry.getMethodHandler(method);
-        if (mh) return mh.handleMethod(method, params);
+        if (mh) {
+          // The session this peer serves, for the handler's Core 3.8.0
+          // refusals (the MLS codes); undefined when it serves none it can
+          // name — the transport's posture then.
+          mh.checkRequest?.(method, params, this.servedSession(params));
+          return mh.handleMethod(method, params);
+        }
         break;
       }
     }
@@ -1408,14 +1582,19 @@ export class Peer implements PeerContext {
   }
 
   /**
-   * Records a starting flow and returns the function that undoes it. Refuses
-   * (-32602) a flow_id that is already active, so a second start cannot replace
-   * the context of the first, and (-31007) a start at capacity.
+   * Records a starting flow and returns the function that undoes it. A
+   * `flow_id` is the session's for good (Core §6.1, spec #83): a start whose
+   * id was already used in the session — live, in flight, or ended — is
+   * -31006 with data `{"reason": "flow_id_in_use", "retryable": false}`, and
+   * the flow that holds the id is never replaced, restarted or otherwise
+   * touched. A start that fails returns its id (it created no flow) through
+   * the undo function, and a session close forgets the session's set.
+   * (-31007) answers a start at capacity.
    */
   private beginFlow(flowId: unknown, flowType: unknown, params: unknown): () => void {
     if (typeof flowId !== "string" || typeof flowType !== "string") return noop;
-    if (this.recordedFlows.has(flowId) || this.sendingFlow.has(flowId)) {
-      throw new WMPError(ErrorCode.InvalidParams, "Invalid params", { reason: "flow_id is already active" });
+    if (this.recordedFlows.has(flowId) || this.sendingFlow.has(flowId) || this.terminalSeen.has(flowId)) {
+      throw new WMPError(ErrorCode.FlowError, "Flow error", { reason: "flow_id_in_use", retryable: false });
     }
     if (this.recordedFlows.size >= MAX_ACTIVE_FLOWS) {
       throw new WMPError(ErrorCode.RateLimited, "Too many active flows");
@@ -1423,13 +1602,9 @@ export class Peer implements PeerContext {
     // The history of finished flows is bounded too, and it is never evicted (a
     // dropped marker would weaken validation): at saturation new flows are
     // refused until the session is renewed.
-    if (this.terminalSeen.size >= MAX_TERMINAL_HISTORY && !this.terminalSeen.has(flowId)) {
+    if (this.terminalSeen.size >= MAX_TERMINAL_HISTORY) {
       throw new WMPError(ErrorCode.RateLimited, "Too many finished flows in this session");
     }
-    // A new flow under a reused ID is not a repeat of the old one's terminal
-    // message. If the start fails the marker comes back (below).
-    const hadTerminal = this.terminalSeen.get(flowId);
-    this.terminalSeen.delete(flowId);
     const q = flowType === "match" && typeof params === "object" && params !== null ? (params as { dcql_query?: unknown }).dcql_query : undefined;
     const rec = { type: flowType, queryIds: q === undefined ? undefined : dcqlQueryIds(q) };
     this.recordedFlows.set(flowId, rec);
@@ -1437,11 +1612,12 @@ export class Peer implements PeerContext {
     const myGen = ++this.genCounter;
     this.flowGen.set(flowId, myGen); // a new flow under this id (tentative until the start succeeds)
     return () => {
-      // Only while this start's own record is still the flow's: if the
-      // replacement already ended, or another flow took the id, the marker is theirs.
+      // Only while this start's own record is still the flow's: if another
+      // flow took the id meanwhile, the context is theirs. The failed start
+      // returns its id: nothing of it stays (no marker was taken — an id,
+      // once used, is never started again).
       if (this.recordedFlows.get(flowId) === rec) {
         this.recordedFlows.delete(flowId);
-        if (hadTerminal !== undefined) this.terminalSeen.set(flowId, hadTerminal);
         // The start failed: the flow generation it allocated goes with it, so work
         // tied to the flow that was there before (a pending cancellation) still matches.
         if (this.flowGen.get(flowId) === myGen) {

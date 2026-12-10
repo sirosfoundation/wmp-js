@@ -76,6 +76,36 @@ function normalize(value: unknown): unknown {
 
 const vectors = loadInteropVectors();
 
+/**
+ * The live interop.json still holds requests that name no session — entries
+ * that predate wmp spec PR #100 (Core §3.2: a session-scoped request other
+ * than wmp.session.create MUST name its session, and one that names none is
+ * -32602 and is not run). The harness names a session for those and logs it
+ * on every run until the spec repo updates them; it is a no-op the day they
+ * carry ids. (The same note go-wmp's interop harness carries.)
+ */
+function nameSessionOfPreWmp100(input: unknown): unknown {
+  const msg = input as { id?: unknown; method?: unknown; params?: { wmp?: Record<string, unknown> } } | undefined;
+  if (
+    !msg ||
+    msg.id === undefined ||
+    typeof msg.method !== "string" ||
+    msg.method === "wmp.session.create" ||
+    msg.method === "wmp.session.resume" ||
+    msg.method === "wmp.message.fetch" ||
+    msg.method === "wmp.relay.register" ||
+    !msg.params ||
+    typeof msg.params.wmp !== "object" ||
+    msg.params.wmp === null ||
+    typeof msg.params.wmp.session_id === "string"
+  ) {
+    return input;
+  }
+  // eslint-disable-next-line no-console -- spec drift, noted on every run
+  console.warn(`spec drift (spec repo TODO): the interop vector's ${msg.method} request names no session (pre-wmp#100); the harness names one`);
+  return { ...msg, params: { ...msg.params, wmp: { ...msg.params.wmp, session_id: "ses-interop" } } };
+}
+
 describe("Interop vectors", () => {
   for (const v of vectors) {
     it(`${v.id}: ${v.description}`, async () => {
@@ -94,7 +124,7 @@ describe("Interop vectors", () => {
 
       new Peer(transport, peerOpts);
 
-      transport.receive(v.input);
+      transport.receive(nameSessionOfPreWmp100(v.input));
 
       // Allow async dispatch to settle.
       await new Promise((resolve) => setTimeout(resolve, 10));

@@ -331,7 +331,7 @@ describe("terminal notifications re-sent by a resume are processed once", () => 
     expect(onFlowComplete).toHaveBeenCalledTimes(1);
   });
 
-  it("a new flow under a reused id is delivered again", async () => {
+  it("a reused id is refused, and the repeats stay repeats (Core 6.1, spec #83)", async () => {
     const onFlowComplete = vi.fn();
     const { peer, t, sid } = await setup(200, { onFlowComplete });
     void peer.startFlow("sign", "f", {}).catch(() => {});
@@ -341,11 +341,12 @@ describe("terminal notifications re-sent by a resume are processed once", () => 
     stub.emit(sid, complete(sid, "f")); // a repeat, different event id
     await settle();
     expect(onFlowComplete).toHaveBeenCalledTimes(1);
-    void peer.startFlow("sign", "f", {}).catch(() => {}); // a new flow under the same id
-    await settle();
+    // An id, once used in the session, is never restarted: the local start
+    // is refused -31006 and the re-sent terminal is still a repeat.
+    await expect(peer.startFlow("sign", "f", {})).rejects.toMatchObject({ code: -31006 });
     stub.emit(sid, complete(sid, "f"));
     await settle();
-    expect(onFlowComplete).toHaveBeenCalledTimes(2);
+    expect(onFlowComplete).toHaveBeenCalledTimes(1);
     expect(t.lastEventId).toBeTruthy();
   });
 });
@@ -449,11 +450,11 @@ describe("terminal bookkeeping (Peer)", () => {
     jsonrpc: "2.0" as const,
     method: kind === "complete" ? "wmp.flow.complete" : "wmp.flow.error",
     params: kind === "complete"
-      ? { wmp: { version: "0.1" }, flow_id: flow, result: { credentials: [] } }
-      : { wmp: { version: "0.1" }, flow_id: flow, code: -31006, message: "x" },
+      ? { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flow, result: { credentials: [] } }
+      : { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flow, code: -31006, message: "x" },
   });
-  const cancel = (flow: string, id = "c") => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1" }, flow_id: flow } });
-  const startReq = (flow: string) => ({ jsonrpc: "2.0" as const, id: `s-${flow}`, method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "sign", flow_id: flow, params: {} } });
+  const cancel = (flow: string, id = "c") => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flow } });
+  const startReq = (flow: string) => ({ jsonrpc: "2.0" as const, id: `s-${flow}`, method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "sign", flow_id: flow, params: {} } });
 
   it("a repeated cancellation is acknowledged again without invoking the handler", async () => {
     const t = new MockTransport();
@@ -491,7 +492,7 @@ describe("terminal bookkeeping (Peer)", () => {
     new Peer(t, { handler: { onFlowError, onFlowStart: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }) } });
     t.receive(startReq("f1"));
     await settle2();
-    const bad = { jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1" }, flow_id: "f1", result: { credential_response_encrypted: true, credentials: [{ credential: "x" }] } } };
+    const bad = { jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: "f1", result: { credential_response_encrypted: true, credentials: [{ credential: "x" }] } } };
     t.receive(bad);
     await settle2();
     t.receive(bad);
@@ -499,51 +500,46 @@ describe("terminal bookkeeping (Peer)", () => {
     expect(onFlowError).toHaveBeenCalledTimes(1);
   });
 
-  it("a refused attempt to reuse a flow id keeps the old flow's terminal marker", async () => {
+  it("an attempt to reuse a flow id is refused and keeps the old flow's terminal marker (Core 6.1, spec #83)", async () => {
     const t = new MockTransport();
     const onFlowComplete = vi.fn();
-    let accept = true;
     new Peer(t, {
       handler: {
-        onFlowStart: async (p) => {
-          if (!accept) throw new WMPError(ErrorCode.InvalidParams, "no");
-          return { wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type };
-        },
+        onFlowStart: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }),
         onFlowComplete,
       },
     });
     t.receive(startReq("f1")); // accepted: a flow this peer knows
     await settle2();
-    accept = false;
     t.receive(done("f1"));
     await settle2();
     expect(onFlowComplete).toHaveBeenCalledTimes(1);
-    t.receive(startReq("f1")); // refused
+    // The ended id is the session's for good: the restart is -31006
+    // flow_id_in_use, the handler never runs, and the flow is untouched.
+    t.receive(startReq("f1"));
     await settle2();
+    expect((t.sent.at(-1) as Response).error).toMatchObject({ code: -31006, data: { reason: "flow_id_in_use", retryable: false } });
     t.receive(done("f1")); // the old flow's terminal, re-sent by a resume
     await settle2();
-    expect(onFlowComplete).toHaveBeenCalledTimes(1);
-    accept = true;
-    t.receive(startReq("f1")); // accepted: a new flow under the id
-    await settle2();
-    t.receive(done("f1"));
-    await settle2();
-    expect(onFlowComplete).toHaveBeenCalledTimes(2);
+    expect(onFlowComplete).toHaveBeenCalledTimes(1); // still a repeat
   });
 
-  it("an accepted replacement flow's terminal may arrive before its start response", async () => {
+  it("a flow's terminal may arrive before its start response (the id is never restarted, Core 6.1)", async () => {
     const t = new MockTransport();
     const onFlowComplete = vi.fn();
     const peer = new Peer(t, { handler: { onFlowComplete } });
-    t.receive(done("f1"));
-    await settle2();
     const started = peer.startFlow("sign", "f1", {});
     await settle2();
-    t.receive(done("f1")); // the replacement's completion, ahead of the response
+    // The flow's completion arrives before the start's response: it is
+    // delivered, and the flow is terminal — a repeat of it is a repeat.
+    t.receive(done("f1"));
     await settle2();
-    expect(onFlowComplete).toHaveBeenCalledTimes(2);
+    expect(onFlowComplete).toHaveBeenCalledTimes(1);
     t.receive({ jsonrpc: "2.0", id: (t.sent[0] as { id: string }).id, result: { wmp: { version: "0.1" }, flow_id: "f1", flow_type: "sign" } });
     await started;
+    t.receive(done("f1"));
+    await settle2();
+    expect(onFlowComplete).toHaveBeenCalledTimes(1);
   });
 
   it("never evicts a marker: replaying thousands of older terminals delivers nothing", async () => {
@@ -567,14 +563,14 @@ describe("terminal bookkeeping (Peer)", () => {
 
 describe("cancellation and recovery bookkeeping (round 3)", () => {
   const settle3 = (ms = 10) => new Promise((r) => setTimeout(r, ms));
-  const cancel = (flow: string, id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1" }, flow_id: flow } });
-  const complete = (flow: string) => ({ jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1" }, flow_id: flow, result: { credentials: [] } } });
+  const cancel = (flow: string, id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flow } });
+  const complete = (flow: string) => ({ jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flow, result: { credentials: [] } } });
 
   it("a flow that ended by complete still reaches the handler on its first cancel", async () => {
     const t = new MockTransport();
     const onFlowCancel = vi.fn(async (p: { wmp: never; flow_id: string }) => ({ wmp: p.wmp, flow_id: p.flow_id, status: "already_complete" }));
     new Peer(t, { handler: { onFlowCancel, onFlowComplete: vi.fn(), onFlowStart: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }) } });
-    t.receive({ jsonrpc: "2.0" as const, id: "s1", method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: "f1", params: {} } });
+    t.receive({ jsonrpc: "2.0" as const, id: "s1", method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: "f1", params: {} } });
     await settle3();
     t.sent.length = 0;
     t.receive(complete("f1"));
@@ -616,26 +612,29 @@ describe("cancellation and recovery bookkeeping (round 3)", () => {
     expect((t.sent[2] as { result: { status: string } }).result.status).toBe("cancelled");
   });
 
-  it("a failed start does not restore a marker over a flow that took the id", async () => {
+  it("a failed start takes no marker and returns its id: the next flow's terminal is not a repeat (Core 6.1)", async () => {
     const t = new MockTransport();
     const onFlowComplete = vi.fn();
     const peer = new Peer(t, { handler: { onFlowStart: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }), onFlowComplete } });
-    t.receive(complete("f")); // the old flow ended: marker
+    t.receive(complete("f")); // an unknown flow's terminal: delivered, not remembered
     await settle3();
     expect(onFlowComplete).toHaveBeenCalledTimes(1);
-    const first = peer.startFlow("sign", "f", {}); // reuse attempt 1, response pending
+    const first = peer.startFlow("sign", "f", {}); // the id is free (no marker was taken)
     first.catch(() => {});
     await settle3();
-    t.receive(complete("f")); // the replacement completes before its start response
+    t.receive({ jsonrpc: "2.0", id: (t.sent[0] as { id: string }).id, error: { code: -31005, message: "x" } }); // the start fails
+    await first.catch(() => {});
+    await settle3();
+    // The failed start returned its id and left no marker behind: a real flow
+    // under it is new, and its completion is delivered, not a repeat.
+    t.receive({ jsonrpc: "2.0", id: "s2", method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "sign", flow_id: "f", params: {} } });
+    await settle3();
+    t.receive(complete("f"));
     await settle3();
     expect(onFlowComplete).toHaveBeenCalledTimes(2);
-    t.receive({ jsonrpc: "2.0", id: "s2", method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "sign", flow_id: "f", params: {} } }); // another flow takes the id
+    t.receive(complete("f")); // and a repeat of THAT terminal is a repeat
     await settle3();
-    t.receive({ jsonrpc: "2.0", id: (t.sent[0] as { id: string }).id, error: { code: -31005, message: "x" } }); // attempt 1 fails late
-    await settle3();
-    t.receive(complete("f")); // the newer flow's completion is delivered, not discarded as a repeat
-    await settle3();
-    expect(onFlowComplete).toHaveBeenCalledTimes(3);
+    expect(onFlowComplete).toHaveBeenCalledTimes(2);
   });
 
   it("gaps that arrive while a resume is pending do not send a second resume with the rotated token", async () => {
@@ -668,17 +667,21 @@ describe("cancellation and recovery bookkeeping (round 3)", () => {
 
 describe("cancellation generations (round 4)", () => {
   const settle4 = (ms = 10) => new Promise((r) => setTimeout(r, ms));
-  const cancel = (flow: string, id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1" }, flow_id: flow } });
-  const complete = (flow: string) => ({ jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1" }, flow_id: flow, result: { credentials: [] } } });
-  const startF = (id: string, flow: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: flow, params: {} } });
+  const cancel = (flow: string, id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flow } });
+  const complete = (flow: string) => ({ jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flow, result: { credentials: [] } } });
+  const startF = (id: string, flow: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: flow, params: {} } });
+  // A new session forgets the old session's flow ids (Core 6.1: an id is
+  // scoped to its session; a reset is the only way an id restarts).
+  const reset = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.session.create", params: { wmp: { version: "0.1" }, security: { mode: "tls" } } });
 
-  it("a cancellation that finishes after its flow ended and another started under the id does not touch the new flow", async () => {
+  it("a cancellation that finishes after its flow ended and a new session's flow under the id does not touch it", async () => {
     const t = new MockTransport();
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     const onFlowComplete = vi.fn();
     new Peer(t, {
       handler: {
+        onSessionCreate: async () => ({ wmp: { version: "0.1", session_id: "ses-1" }, capabilities: {}, security: { mode: "tls" } }),
         onFlowStart: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }),
         onFlowCancel: async (p) => {
           await gate;
@@ -687,6 +690,8 @@ describe("cancellation generations (round 4)", () => {
         onFlowComplete,
       },
     });
+    t.receive(reset("r0")); // the first session this peer serves
+    await settle4();
     t.receive(startF("s1", "f"));
     await settle4();
     t.receive(cancel("f", "c1")); // pending
@@ -694,16 +699,18 @@ describe("cancellation generations (round 4)", () => {
     t.receive(complete("f")); // the original flow ends
     await settle4();
     expect(onFlowComplete).toHaveBeenCalledTimes(1);
-    t.receive(startF("s2", "f")); // a replacement under the same id
+    t.receive(reset("r")); // a new session: its flow bookkeeping starts clean
+    await settle4();
+    t.receive(startF("s2", "f")); // a new flow under the same id, in the new session
     await settle4();
     release(); // the old cancellation finishes now
     await settle4();
-    t.receive(complete("f")); // the replacement's completion must be delivered
+    t.receive(complete("f")); // the new flow's completion must be delivered
     await settle4();
     expect(onFlowComplete).toHaveBeenCalledTimes(2);
   });
 
-  it("a replacement flow's cancellation does not share the old generation's pending one", async () => {
+  it("a new session's flow under the id does not share the old generation's pending cancellation", async () => {
     const t = new MockTransport();
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
@@ -711,16 +718,20 @@ describe("cancellation generations (round 4)", () => {
       await gate;
       return { wmp: p.wmp, flow_id: p.flow_id, status: "cancelled" };
     });
-    new Peer(t, { handler: { onFlowStart: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }), onFlowCancel, onFlowComplete: vi.fn() } });
+    new Peer(t, { handler: { onSessionCreate: async () => ({ wmp: { version: "0.1", session_id: "ses-1" }, capabilities: {}, security: { mode: "tls" } }), onFlowStart: async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }), onFlowCancel, onFlowComplete: vi.fn() } });
+    t.receive(reset("r0")); // the first session this peer serves
+    await settle4();
     t.receive(startF("s1", "f"));
     await settle4();
     t.receive(cancel("f", "c1"));
     await settle4();
     t.receive(complete("f"));
     await settle4();
+    t.receive(reset("r")); // a new session: its flow bookkeeping starts clean
+    await settle4();
     t.receive(startF("s2", "f"));
     await settle4();
-    t.receive(cancel("f", "c2")); // the replacement's own cancellation
+    t.receive(cancel("f", "c2")); // the new flow's own cancellation
     await settle4();
     expect(onFlowCancel).toHaveBeenCalledTimes(2);
     release();
@@ -748,7 +759,7 @@ describe("cancellation generations (round 4)", () => {
 
 describe("resumes and cancellations across sessions (round 5)", () => {
   const settle5 = (ms = 10) => new Promise((r) => setTimeout(r, ms));
-  const cancel = (flow: string, id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1" }, flow_id: flow } });
+  const cancel = (flow: string, id: string, sid = "ses-1") => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1", session_id: sid }, flow_id: flow } });
   const created = async (peer: Peer, t: MockTransport, sid: string, token = "rt1") => {
     const p = peer.createSession({});
     await settle5();
@@ -826,14 +837,14 @@ describe("resumes and cancellations across sessions (round 5)", () => {
     await settle5();
     expect(onFlowCancel).toHaveBeenCalledTimes(1);
     await created(peer, t, "ses-2"); // a new session resets the flow state
-    t.receive(cancel("x", "c2")); // the same id in the new session must not share the old promise
+    t.receive(cancel("x", "c2", "ses-2")); // the same id in the new session must not share the old promise
     await settle5();
     expect(onFlowCancel).toHaveBeenCalledTimes(2);
     gates[0](); // the old session's handler finishes
     await settle5();
     void peer.startFlow("sign", "x", {}).catch(() => {}); // a flow with that id in the new session
     await settle5();
-    t.receive({ jsonrpc: "2.0", method: "wmp.flow.complete", params: { wmp: { version: "0.1" }, flow_id: "x", result: { credentials: [] } } });
+    t.receive({ jsonrpc: "2.0", method: "wmp.flow.complete", params: { wmp: { version: "0.1", session_id: "ses-2" }, flow_id: "x", result: { credentials: [] } } });
     await settle5();
     expect(onFlowComplete).toHaveBeenCalledTimes(1); // not suppressed as already cancelled
     gates[1]();
@@ -854,12 +865,12 @@ describe("resumes and cancellations across sessions (round 5)", () => {
     await created(peer, t, "ses-2");
     void peer.startFlow("sign", "x", {}).catch(() => {});
     await settle5();
-    t.receive({ jsonrpc: "2.0", method: "wmp.flow.complete", params: { wmp: { version: "0.1" }, flow_id: "x", result: { credentials: [] } } }); // x ended in the new session
+    t.receive({ jsonrpc: "2.0", method: "wmp.flow.complete", params: { wmp: { version: "0.1", session_id: "ses-2" }, flow_id: "x", result: { credentials: [] } } }); // x ended in the new session
     await settle5();
     gates[0](); // the old cancellation finishes now
     await settle5();
     t.sent.length = 0;
-    t.receive(cancel("x", "c2")); // first cancel of x in the new session: reaches the handler
+    t.receive(cancel("x", "c2", "ses-2")); // first cancel of x in the new session: reaches the handler
     await settle5();
     expect(onFlowCancel).toHaveBeenCalledTimes(2);
     expect((t.sent[0] as { result: { status: string } }).result.status).toBe("cancel-handler");
@@ -868,9 +879,9 @@ describe("resumes and cancellations across sessions (round 5)", () => {
 
 describe("stable flow generations and recovery epochs (round 6)", () => {
   const settle6 = (ms = 10) => new Promise((r) => setTimeout(r, ms));
-  const cancel = (flow: string, id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1" }, flow_id: flow } });
-  const startF = (id: string, flow: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: flow, params: {} } });
-  const complete = (flow: string) => ({ jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1" }, flow_id: flow, result: { credentials: [] } } });
+  const cancel = (flow: string, id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flow } });
+  const startF = (id: string, flow: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: flow, params: {} } });
+  const complete = (flow: string) => ({ jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flow, result: { credentials: [] } } });
   const onStart = async (p: { wmp: never; flow_id: string; flow_type: string }) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type });
 
   it("a repeat while the first cancellation is pending shares it even after the flow completed, and the outcome is recorded", async () => {
@@ -992,25 +1003,22 @@ describe("stable flow generations and recovery epochs (round 6)", () => {
 
 describe("rolled-back generations and per-session recovery queue (round 7)", () => {
   const settle7 = (ms = 10) => new Promise((r) => setTimeout(r, ms));
-  const cancel = (flow: string, id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1" }, flow_id: flow } });
-  const startF = (id: string, flow: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: flow, params: {} } });
-  const complete = (flow: string) => ({ jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1" }, flow_id: flow, result: { credentials: [] } } });
+  const cancel = (flow: string, id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flow } });
+  const startF = (id: string, flow: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: flow, params: {} } });
+  const complete = (flow: string) => ({ jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flow, result: { credentials: [] } } });
 
-  it("a rejected reuse of the id leaves the generation a pending cancellation belongs to", async () => {
+  it("a refused reuse of the id leaves the generation a pending cancellation belongs to (Core 6.1, spec #83)", async () => {
     const t = new MockTransport();
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
-    let accept = true;
     const onFlowCancel = vi.fn(async (p: { wmp: never; flow_id: string }) => {
       await gate;
       return { wmp: p.wmp, flow_id: p.flow_id, status: "cancelled" };
     });
+    const onFlowStart = vi.fn(async (p) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type }));
     new Peer(t, {
       handler: {
-        onFlowStart: async (p) => {
-          if (!accept) throw new WMPError(ErrorCode.InvalidParams, "no");
-          return { wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type };
-        },
+        onFlowStart,
         onFlowCancel,
         onFlowComplete: vi.fn(),
       },
@@ -1021,9 +1029,9 @@ describe("rolled-back generations and per-session recovery queue (round 7)", () 
     await settle7();
     t.receive(complete("f")); // the flow ends
     await settle7();
-    accept = false;
-    t.receive(startF("s2", "f")); // an attempt to reuse the id is rejected
+    t.receive(startF("s2", "f")); // the ended id is the session's for good: refused
     await settle7();
+    expect((t.sent.at(-1) as Response).error).toMatchObject({ code: -31006, data: { reason: "flow_id_in_use", retryable: false } });
     release(); // the original cancellation finishes
     await settle7();
     expect(onFlowCancel).toHaveBeenCalledTimes(1);
@@ -1139,7 +1147,7 @@ describe("stub: a reused flow id starts clean (round 9)", () => {
 describe("housekeeping (round 9)", () => {
   const settle9 = (ms = 10) => new Promise((r) => setTimeout(r, ms));
   const gens = (peer: Peer) => (peer as unknown as { flowGen: Map<string, number> }).flowGen;
-  const startF = (id: string, flow: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: flow, params: {} } });
+  const startF = (id: string, flow: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: flow, params: {} } });
   const onStart = async (p: { wmp: never; flow_id: string; flow_type: string }) => ({ wmp: p.wmp, flow_id: p.flow_id, flow_type: p.flow_type });
 
   it("flow generations are reclaimed when a flow is finished locally or its cancellation succeeded", async () => {
@@ -1167,7 +1175,7 @@ describe("housekeeping (round 9)", () => {
     const peer = new Peer(t, { handler: { onFlowStart: onStart as never, onFlowCancel: async (p) => { await gate; return { wmp: p.wmp, flow_id: p.flow_id, status: "cancelled" }; }, onFlowComplete: vi.fn() } });
     t.receive(startF("s", "f"));
     await settle9();
-    t.receive({ jsonrpc: "2.0", id: "c1", method: "wmp.flow.cancel", params: { wmp: { version: "0.1" }, flow_id: "f" } });
+    t.receive({ jsonrpc: "2.0", id: "c1", method: "wmp.flow.cancel", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: "f" } });
     await settle9();
     await peer.flowComplete("f", {}); // finished locally while the cancellation is pending
     expect(gens(peer).size).toBe(1);
@@ -1387,9 +1395,9 @@ describe("stale streams and session ends (round 10)", () => {
 
 describe("overlapping cancellations of one flow id (round 10)", () => {
   const settle10 = (ms = 10) => new Promise((r) => setTimeout(r, ms));
-  const cancel = (flow: string, id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1" }, flow_id: flow } });
-  const startF = (id: string, flow: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: flow, params: {} } });
-  const complete = (flow: string) => ({ jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1" }, flow_id: flow, result: { credentials: [] } } });
+  const cancel = (flow: string, id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flow } });
+  const startF = (id: string, flow: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_type: "x", flow_id: flow, params: {} } });
+  const complete = (flow: string) => ({ jsonrpc: "2.0" as const, method: "wmp.flow.complete", params: { wmp: { version: "0.1", session_id: "ses-1" }, flow_id: flow, result: { credentials: [] } } });
 
   it("an older pending cancellation keeps the generation entry while a replacement's own cancellation comes and goes", async () => {
     const t = new MockTransport();
@@ -1502,21 +1510,21 @@ describe("first binding, create requests, cancellation bookkeeping across resets
       t.receive({ jsonrpc: "2.0", id: (t.sent.at(-1) as { id: string }).id, result: { wmp: { version: "0.1", session_id: sid }, capabilities: {}, security: { mode: "tls" }, resumption_token: "rt" } });
       await p;
     };
-    const cancel = (id: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1" }, flow_id: "x" } });
+    const cancel = (id: string, sid: string) => ({ jsonrpc: "2.0" as const, id, method: "wmp.flow.cancel", params: { wmp: { version: "0.1", session_id: sid }, flow_id: "x" } });
     await created("ses-A");
-    t.receive(cancel("c1")); // A's cancellation, pending
+    t.receive(cancel("c1", "ses-A")); // A's cancellation, pending
     await settle11();
     await created("ses-B"); // reset
-    t.receive({ jsonrpc: "2.0", id: "s", method: "wmp.flow.start", params: { wmp: { version: "0.1" }, flow_type: "x", flow_id: "x", params: {} } }); // x exists in B
+    t.receive({ jsonrpc: "2.0", id: "s", method: "wmp.flow.start", params: { wmp: { version: "0.1", session_id: "ses-B" }, flow_type: "x", flow_id: "x", params: {} } }); // x exists in B
     await settle11();
-    t.receive(cancel("c2")); // B's cancellation of the same id, pending (captures x's generation)
+    t.receive(cancel("c2", "ses-B")); // B's cancellation of the same id, pending (captures x's generation)
     await settle11();
-    t.receive({ jsonrpc: "2.0", method: "wmp.flow.complete", params: { wmp: { version: "0.1" }, flow_id: "x", result: { credentials: [] } } }); // x ends: its generation is kept only for the pending cancellation
+    t.receive({ jsonrpc: "2.0", method: "wmp.flow.complete", params: { wmp: { version: "0.1", session_id: "ses-B" }, flow_id: "x", result: { credentials: [] } } }); // x ends: its generation is kept only for the pending cancellation
     await settle11();
     expect(onFlowCancel).toHaveBeenCalledTimes(2);
     gates[0](); // A's handler finishes: it must not decrement B's count or reclaim B's generation
     await settle11();
-    t.receive(cancel("c3")); // a replay in B while B's handler is still running: shared
+    t.receive(cancel("c3", "ses-B")); // a replay in B while B's handler is still running: shared
     await settle11();
     expect(onFlowCancel).toHaveBeenCalledTimes(2);
     gates[1]();

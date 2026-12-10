@@ -111,6 +111,17 @@ export interface MethodHandler {
   /** Method names this handler supports. */
   methods(): string[];
 
+  /**
+   * Optional: the refusals a session-scoped request must clear before the
+   * handler runs. The Peer calls it before handleMethod with the session it
+   * serves — `{ id, mode }` when the request names the session this peer
+   * holds and that session's negotiated security mode, undefined when the
+   * peer serves none it can speak for (Core §3.8.0's refusals are then the
+   * embedding transport's posture). Throw a WMPError to refuse; nothing of
+   * the request is echoed.
+   */
+  checkRequest?(method: string, params: unknown, session: { id?: string; mode?: string } | undefined): void;
+
   handleMethod(method: string, params: unknown): Promise<unknown>;
 }
 
