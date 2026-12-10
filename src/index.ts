@@ -308,9 +308,12 @@ export {
   verifyRequestProof,
   requestProofFromHeader,
   webCryptoProofSigner,
+  ed448ProofSigner,
+  mlDsaProofSigner,
 } from "./proof.js";
 export type {
   RequestProofAlgorithm,
+  MlDsaAlgorithm,
   RequestProofSigner,
   RequestProofClaims,
   CreateRequestProofOptions,
@@ -319,6 +322,21 @@ export type {
   RequestProofReplayCache,
   VerifiedRequestProof,
 } from "./proof.js";
+
+// The registry key forms (Core 5.4a): keys not tied to WebCrypto's CryptoKey,
+// the JWK import, and the RFC 7638 thumbprint
+export {
+  ed448VerificationKey,
+  mlDsaVerificationKey,
+  webCryptoVerificationKey,
+  verificationKeyFromSpki,
+  verificationKeyFromJwk,
+  verificationKeyJwk,
+  jwkThumbprint,
+} from "./key.js";
+export type {
+  VerificationKey,
+} from "./key.js";
 
 // Non-repudiation signatures (Core 5.4)
 export {

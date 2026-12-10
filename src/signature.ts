@@ -7,13 +7,16 @@
 
 import {
   ALGORITHMS,
-  algorithmOfKey,
   certificateSpki,
   fromBase64,
+  isVerificationKey,
   toBase64,
   toBase64Url,
+  verificationKeyFromSpki,
+  webCryptoVerificationKey,
   type RequestProofAlgorithm,
   type RequestProofSigner,
+  type VerificationKey,
 } from "./proof.js";
 
 /** A content signature that does not verify. A receiver answers the message with -31010. */
@@ -125,11 +128,13 @@ export interface VerifyContentSignatureOptions {
    */
   verifyChain?: (chain: Uint8Array[]) => void | Promise<void>;
   /**
-   * Returns the public key of a `kid`, or undefined. A signature that names
+   * Returns the public key of a `kid`, or undefined: a WebCrypto `CryptoKey`
+   * or a {@link VerificationKey} — an Ed448 or ML-DSA key WebCrypto does not
+   * serve, or the result of `verificationKeyFromJwk`. A signature that names
    * its key only by `kid` is refused when this is not set.
    */
-  resolveKey?: (kid: string) => CryptoKey | undefined | Promise<CryptoKey | undefined>;
-  /** Accepted algorithms. Default: ES256, ES384, ES512, EdDSA. */
+  resolveKey?: (kid: string) => (CryptoKey | VerificationKey) | undefined | Promise<(CryptoKey | VerificationKey) | undefined>;
+  /** Accepted algorithms. Default: every registry algorithm this library implements (WMP Core section 5.4a). */
   algorithms?: RequestProofAlgorithm[];
 }
 
@@ -140,8 +145,12 @@ export interface VerifiedContentSignature {
   chain?: Uint8Array[];
   /** The `kid` header, when present. */
   kid?: string;
-  /** The public key that verified the signature. */
-  key: CryptoKey;
+  /**
+   * The verification key that verified the signature: a VerificationKey,
+   * whatever backs the algorithm (a `CryptoKey` a resolver returned is
+   * wrapped).
+   */
+  key: VerificationKey;
 }
 
 function decodeBase64Url(s: string, what: string): Uint8Array {
@@ -199,28 +208,33 @@ function headerKid(header: Record<string, unknown>): string | undefined {
   return kid;
 }
 
-async function leafKey(chain: Uint8Array[], alg: RequestProofAlgorithm, opts: VerifyContentSignatureOptions): Promise<CryptoKey> {
+async function leafKey(chain: Uint8Array[], alg: RequestProofAlgorithm, opts: VerifyContentSignatureOptions): Promise<VerificationKey> {
   if (!opts.verifyChain) throw new ContentSignatureError("x5c signatures are not accepted");
   try {
-    const spki = certificateSpki(chain[0]) as BufferSource;
-    return await crypto.subtle.importKey("spki", spki, ALGORITHMS[alg].importParams, true, ["verify"]);
+    return await verificationKeyFromSpki(certificateSpki(chain[0]), alg);
   } catch {
     throw new ContentSignatureError(`leaf key does not fit algorithm ${alg}`);
   }
 }
 
-async function kidKey(kid: string | undefined, alg: RequestProofAlgorithm, opts: VerifyContentSignatureOptions): Promise<CryptoKey> {
+async function kidKey(kid: string | undefined, alg: RequestProofAlgorithm, opts: VerifyContentSignatureOptions): Promise<VerificationKey> {
   if (kid === undefined) throw new ContentSignatureError("the header names no key");
   if (!opts.resolveKey) throw new ContentSignatureError("kid signatures are not accepted");
-  let key: CryptoKey | undefined;
+  let key: (CryptoKey | VerificationKey) | undefined;
   try {
     key = await opts.resolveKey(kid);
   } catch {
     key = undefined;
   }
   if (!key) throw new ContentSignatureError("kid does not resolve");
-  if (algorithmOfKey(key) !== alg) throw new ContentSignatureError(`key does not fit algorithm ${alg}`);
-  return key;
+  let vk: VerificationKey;
+  try {
+    vk = isVerificationKey(key) ? key : webCryptoVerificationKey(key);
+  } catch {
+    throw new ContentSignatureError(`key does not fit algorithm ${alg}`);
+  }
+  if (vk.alg !== alg) throw new ContentSignatureError(`key does not fit algorithm ${alg}`);
+  return vk;
 }
 
 /**
@@ -245,7 +259,10 @@ export async function verifyContentSignature(
   const kid = headerKid(header);
   const key = chain ? await leafKey(chain, alg, opts) : await kidKey(kid, alg, opts);
 
-  if (sig.length !== ALGORITHMS[alg].size) throw new ContentSignatureError("signature length");
+  // The size is the algorithm's own, carried by the key — an ML-DSA-87
+  // signature is 4,627 bytes and no fixed-size buffer may assume less (WMP
+  // Core section 5.4a).
+  if (sig.length !== key.signatureLength) throw new ContentSignatureError("signature length");
   let canonical: string;
   try {
     canonical = canonicalize(content);
@@ -254,8 +271,7 @@ export async function verifyContentSignature(
   }
   let valid = false;
   try {
-    const input = encoder.encode(`${parts[0]}.${canonical}`);
-    valid = await crypto.subtle.verify(ALGORITHMS[alg].verifyParams, key, sig as BufferSource, input as BufferSource);
+    valid = await key.verify(encoder.encode(`${parts[0]}.${canonical}`), sig);
   } catch {
     valid = false;
   }
