@@ -3,6 +3,41 @@
 // A compact JWS, modelled on DPoP (RFC 9449), that binds one HTTP request to
 // one WMP session and proves possession of the key the session was
 // authenticated with. It is sent as "Authorization: DPoP <proof>".
+//
+// The proof's `alg` is drawn from the algorithm registry (WMP Core section
+// 5.4a); the key forms, the JWK import and the RFC 7638 thumbprint live in
+// ./key.ts, one dispatch point for every registry algorithm this library
+// implements.
+
+import { ed448 } from "@noble/curves/ed448.js";
+import { ml_dsa44, ml_dsa65, ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
+import {
+  ALGORITHMS,
+  algorithmOfKey,
+  certificateSpki,
+  fromBase64,
+  isVerificationKey,
+  toBase64,
+  toBase64Url,
+  verificationKeyFromSpki,
+  webCryptoVerificationKey,
+  type MlDsaAlgorithm,
+  type RequestProofAlgorithm,
+  type VerificationKey,
+} from "./key.js";
+
+export {
+  ALGORITHMS,
+  algorithmOfKey,
+  certificateSpki,
+  fromBase64,
+  isVerificationKey,
+  toBase64,
+  toBase64Url,
+  verificationKeyFromSpki,
+  webCryptoVerificationKey,
+} from "./key.js";
+export type { MlDsaAlgorithm, RequestProofAlgorithm, VerificationKey } from "./key.js";
 
 /** The "typ" header parameter of a proof. */
 export const REQUEST_PROOF_TYPE = "wmp-proof+jwt";
@@ -10,25 +45,6 @@ export const REQUEST_PROOF_TYPE = "wmp-proof+jwt";
 export const REQUEST_PROOF_SCHEME = "DPoP";
 /** Default clock-skew tolerance in seconds (WMP Core section 8.5.1). */
 export const REQUEST_PROOF_SKEW_SECONDS = 30;
-
-export type RequestProofAlgorithm = "ES256" | "ES384" | "ES512" | "EdDSA";
-
-/** @internal */
-export const ALGORITHMS: Record<
-  RequestProofAlgorithm,
-  { importParams: EcKeyImportParams | Algorithm; verifyParams: EcdsaParams | Algorithm; size: number }
-> = {
-  ES256: { importParams: { name: "ECDSA", namedCurve: "P-256" }, verifyParams: { name: "ECDSA", hash: "SHA-256" }, size: 64 },
-  ES384: { importParams: { name: "ECDSA", namedCurve: "P-384" }, verifyParams: { name: "ECDSA", hash: "SHA-384" }, size: 96 },
-  ES512: { importParams: { name: "ECDSA", namedCurve: "P-521" }, verifyParams: { name: "ECDSA", hash: "SHA-512" }, size: 132 },
-  EdDSA: { importParams: { name: "Ed25519" }, verifyParams: { name: "Ed25519" }, size: 64 },
-};
-
-const CURVE_ALGORITHMS: Record<string, RequestProofAlgorithm> = {
-  "P-256": "ES256",
-  "P-384": "ES384",
-  "P-521": "ES512",
-};
 
 /** A proof that does not pass verification. A server answers the request with 401. */
 export class RequestProofError extends Error {
@@ -86,26 +102,6 @@ export interface CreateRequestProofOptions {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
-/** @internal */
-export function toBase64(bytes: Uint8Array): string {
-  let s = "";
-  for (const b of bytes) s += String.fromCodePoint(b);
-  return btoa(s);
-}
-
-/** @internal */
-export function fromBase64(s: string): Uint8Array {
-  const bin = atob(s);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.codePointAt(i)!;
-  return out;
-}
-
-/** @internal */
-export function toBase64Url(bytes: Uint8Array): string {
-  return toBase64(bytes).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-}
-
 function fromBase64Url(s: string, what: string): Uint8Array {
   if (!/^[A-Za-z0-9_-]*$/.test(s) || s.length % 4 === 1) throw new RequestProofError(`${what} encoding`);
   const out = fromBase64(s.replaceAll("-", "+").replaceAll("_", "/"));
@@ -153,18 +149,52 @@ function canonicalClaims(c: RequestProofClaims): string {
 export function webCryptoProofSigner(key: CryptoKey): RequestProofSigner {
   const alg = algorithmOfKey(key);
   if (alg === undefined) throw new Error("unsupported key for a request proof");
-  const params = ALGORITHMS[alg].verifyParams;
+  const params = ALGORITHMS[alg].webcrypto!.verifyParams;
   return {
     alg,
     sign: async (input) => new Uint8Array(await crypto.subtle.sign(params, key, input as BufferSource)),
   };
 }
 
-/** @internal */
-export function algorithmOfKey(key: CryptoKey): RequestProofAlgorithm | undefined {
-  if (key.algorithm.name === "Ed25519") return "EdDSA";
-  if (key.algorithm.name === "ECDSA") return CURVE_ALGORITHMS[(key.algorithm as EcKeyAlgorithm).namedCurve];
-  return undefined;
+/**
+ * A signer for an Ed448 private key (RFC 8032 section 5.2.5: 57 bytes, the
+ * `d` member of its RFC 8037 section 2 OKP JWK), backed by @noble/curves —
+ * WebCrypto has no Ed448 in most browsers. The JWS `alg` is the
+ * fully-specified `Ed448` (RFC 9864 section 4.1.1; WMP Core section 5.4a),
+ * never the polymorphic `EdDSA`: the identifier alone could not say which
+ * curve signed. Ed448 signs the JWS signing input itself, with pure EdDSA
+ * and the empty context (RFC 8037 section 3.1.1); RFC 8032 section 7.4's
+ * contextualized vectors do not verify through this signer.
+ */
+export function ed448ProofSigner(secretKey: Uint8Array): RequestProofSigner {
+  // Validates the length and gives the public key; the signer refuses a
+  // malformed key here, not at the first proof.
+  ed448.getPublicKey(secretKey);
+  return {
+    alg: "Ed448",
+    sign: (input) => ed448.sign(input, secretKey),
+  };
+}
+
+/**
+ * A signer for an ML-DSA private key, backed by @noble/post-quantum. The key
+ * is the 32-byte seed of RFC 9964 section 4 (the `priv` member of an AKP
+ * JWK), from which the parameter set's expanded private key is derived; `alg`
+ * names the parameter set (FIPS 204) and an ML-DSA-44 key signs no other
+ * identifier. ML-DSA signs the JWS signing input itself, pure, with the ctx
+ * parameter the empty string (RFC 9964 section 5), and — FIPS 204 permits
+ * deterministic and randomized signing, and a verifier cannot tell them
+ * apart (RFC 9881 section 9) — deterministically: the signature is a function
+ * of the key and the input alone, with no randomness source required at
+ * signing time.
+ */
+export function mlDsaProofSigner(alg: MlDsaAlgorithm, seed: Uint8Array): RequestProofSigner {
+  const dsa = alg === "ML-DSA-44" ? ml_dsa44 : alg === "ML-DSA-65" ? ml_dsa65 : ml_dsa87;
+  const { secretKey } = dsa.keygen(seed);
+  return {
+    alg,
+    sign: (input) => dsa.sign(input, secretKey, { extraEntropy: false }),
+  };
 }
 
 /** Makes a compact JWS proof for one request. */
@@ -229,11 +259,13 @@ export interface VerifyRequestProofOptions {
    */
   verifyChain?: (chain: Uint8Array[]) => void | Promise<void>;
   /**
-   * Returns the public key of a `kid` (a DID Document key id), or undefined.
+   * Returns the public key of a `kid` (a DID Document key id), or undefined: a
+   * WebCrypto `CryptoKey` or a {@link VerificationKey} — an Ed448 or ML-DSA
+   * key WebCrypto does not serve, or the result of `verificationKeyFromJwk`.
    * A proof with a kid is refused when this is not set.
    */
-  resolveKey?: (kid: string) => CryptoKey | undefined | Promise<CryptoKey | undefined>;
-  /** Accepted algorithms. Default: ES256, ES384, ES512, EdDSA. */
+  resolveKey?: (kid: string) => (CryptoKey | VerificationKey) | undefined | Promise<(CryptoKey | VerificationKey) | undefined>;
+  /** Accepted algorithms. Default: every registry algorithm this library implements (WMP Core section 5.4a). */
   algorithms?: RequestProofAlgorithm[];
   /** Clock-skew tolerance on `iat`, seconds. Default 30. */
   skewSeconds?: number;
@@ -257,8 +289,14 @@ export interface VerifiedRequestProof {
   chain?: Uint8Array[];
   /** The `kid` header. Undefined for an `x5c` proof. */
   kid?: string;
-  /** The public key that verified the signature. */
-  key: CryptoKey;
+  /**
+   * The verification key that verified the signature: a VerificationKey,
+   * whatever backs the algorithm (a `CryptoKey` a resolver returned is
+   * wrapped). The caller still matches the returned identity (the leaf
+   * certificate's SAN, or the key id) to the principal the session was
+   * created under.
+   */
+  key: VerificationKey;
 }
 
 function parseObject(bytes: Uint8Array, what: string): Record<string, unknown> {
@@ -278,46 +316,7 @@ function stringMember(o: Record<string, unknown>, name: string): string {
   return v;
 }
 
-// --- minimal DER reading: the subjectPublicKeyInfo of a certificate ---------
-
-function readTlv(der: Uint8Array, at: number): { tag: number; start: number; end: number } {
-  if (at + 2 > der.length) throw new Error("truncated");
-  const tag = der[at];
-  let len = der[at + 1];
-  let start = at + 2;
-  if (len & 0x80) {
-    const n = len & 0x7f;
-    if (n === 0 || n > 4 || start + n > der.length) throw new Error("bad length");
-    len = 0;
-    for (let i = 0; i < n; i++) len = len * 256 + der[start + i];
-    start += n;
-  }
-  if (start + len > der.length) throw new Error("truncated");
-  return { tag, start, end: start + len };
-}
-
-/** Returns the DER subjectPublicKeyInfo of an X.509 certificate. @internal */
-export function certificateSpki(der: Uint8Array): Uint8Array {
-  const cert = readTlv(der, 0);
-  if (cert.tag !== 0x30 || cert.end !== der.length) throw new Error("not a certificate");
-  const tbs = readTlv(der, cert.start);
-  if (tbs.tag !== 0x30) throw new Error("not a certificate");
-  let at = tbs.start;
-  let field = readTlv(der, at);
-  if (field.tag === 0xa0) {
-    // the explicit version
-    at = field.end;
-    field = readTlv(der, at);
-  }
-  // serialNumber, signature, issuer, validity, subject
-  for (let i = 0; i < 5; i++) {
-    at = field.end;
-    if (at >= tbs.end) throw new Error("not a certificate");
-    field = readTlv(der, at);
-  }
-  if (field.tag !== 0x30 || field.end > tbs.end) throw new Error("not a certificate");
-  return der.slice(at, field.end);
-}
+// --- the key a proof names: the leaf of its x5c chain, or the key of its kid -
 
 function parseChain(v: unknown): Uint8Array[] {
   if (!Array.isArray(v) || v.length === 0) throw new RequestProofError("x5c is not a non-empty array");
@@ -330,7 +329,7 @@ function parseChain(v: unknown): Uint8Array[] {
 }
 
 interface ProofKey {
-  key: CryptoKey;
+  key: VerificationKey;
   chain?: Uint8Array[];
   kid?: string;
 }
@@ -349,8 +348,7 @@ async function chainKey(header: Record<string, unknown>, alg: RequestProofAlgori
   const chain = parseChain(header.x5c);
   if (!opts.verifyChain) throw new RequestProofError("x5c proofs are not accepted");
   try {
-    const spki = certificateSpki(chain[0]) as BufferSource;
-    return { chain, key: await crypto.subtle.importKey("spki", spki, ALGORITHMS[alg].importParams, true, ["verify"]) };
+    return { chain, key: await verificationKeyFromSpki(certificateSpki(chain[0]), alg) };
   } catch {
     throw new RequestProofError(`leaf key does not fit algorithm ${alg}`);
   }
@@ -359,15 +357,21 @@ async function chainKey(header: Record<string, unknown>, alg: RequestProofAlgori
 async function resolvedKey(header: Record<string, unknown>, alg: RequestProofAlgorithm, opts: VerifyRequestProofOptions): Promise<ProofKey> {
   const kid = stringMember(header, "kid");
   if (!opts.resolveKey) throw new RequestProofError("kid proofs are not accepted");
-  let key: CryptoKey | undefined;
+  let key: (CryptoKey | VerificationKey) | undefined;
   try {
     key = await opts.resolveKey(kid);
   } catch {
     key = undefined;
   }
   if (!key) throw new RequestProofError("kid does not resolve");
-  if (algorithmOfKey(key) !== alg) throw new RequestProofError(`key does not fit algorithm ${alg}`);
-  return { kid, key };
+  let vk: VerificationKey;
+  try {
+    vk = isVerificationKey(key) ? key : webCryptoVerificationKey(key);
+  } catch {
+    throw new RequestProofError(`key does not fit algorithm ${alg}`);
+  }
+  if (vk.alg !== alg) throw new RequestProofError(`key does not fit algorithm ${alg}`);
+  return { kid, key: vk };
 }
 
 /** The key the header names: the leaf of its x5c chain, or the key of its kid. */
@@ -377,11 +381,14 @@ function proofKey(header: Record<string, unknown>, alg: RequestProofAlgorithm, o
   return hasChain ? chainKey(header, alg, opts) : resolvedKey(header, alg, opts);
 }
 
-async function checkSignature(alg: RequestProofAlgorithm, key: CryptoKey, input: string, sig: Uint8Array): Promise<void> {
-  if (sig.length !== ALGORITHMS[alg].size) throw new RequestProofError("signature length");
+async function checkSignature(key: VerificationKey, input: string, sig: Uint8Array): Promise<void> {
+  // The size is the algorithm's own, carried by the key — an ML-DSA-87 proof's
+  // signature is 4,627 bytes and no fixed-size buffer may assume less (WMP
+  // Core section 5.4a).
+  if (sig.length !== key.signatureLength) throw new RequestProofError("signature length");
   let valid = false;
   try {
-    valid = await crypto.subtle.verify(ALGORITHMS[alg].verifyParams, key, sig as BufferSource, encoder.encode(input) as BufferSource);
+    valid = await key.verify(encoder.encode(input), sig);
   } catch {
     valid = false;
   }
@@ -444,7 +451,7 @@ export async function verifyRequestProof(
 
   const alg = headerAlgorithm(header, opts);
   const { key, chain, kid } = await proofKey(header, alg, opts);
-  await checkSignature(alg, key, `${parts[0]}.${parts[1]}`, sig);
+  await checkSignature(key, `${parts[0]}.${parts[1]}`, sig);
   const claims = parseClaims(parseObject(payloadBytes, "payload"));
   await checkBinding(claims, expect);
 

@@ -4,13 +4,23 @@ import {
   verifyRequestProof,
   requestProofFromHeader,
   webCryptoProofSigner,
+  ed448ProofSigner,
+  mlDsaProofSigner,
   MemoryRequestProofReplayCache,
   RequestProofError,
   type RequestProofSigner,
   type VerifyRequestProofOptions,
 } from "../src/proof.js";
+import { verificationKeyFromJwk } from "../src/key.js";
 import { HttpSseTransport } from "../src/transport.js";
 import { createRequest } from "../src/jsonrpc.js";
+import { certAroundSpki, mlDsaSpki } from "./support/certs.js";
+import {
+  ED448_VECTORS,
+  ML_DSA_EXAMPLES,
+  RFC9881_SEED,
+  RFC9881_SPKI_PEM,
+} from "./support/registry-vectors.js";
 
 const EPOCH = 1795526400;
 const now = () => EPOCH;
@@ -25,6 +35,7 @@ const GO_PROOF =
 const b64url = (b: Uint8Array) => Buffer.from(b).toString("base64url");
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 const json = (s: string) => JSON.parse(Buffer.from(s, "base64url").toString("utf8"));
+const hex = (s: string) => new Uint8Array(Buffer.from(s, "hex"));
 
 async function ecKey(curve = "P-256"): Promise<CryptoKeyPair> {
   return crypto.subtle.generateKey({ name: "ECDSA", namedCurve: curve }, true, ["sign", "verify"]);
@@ -292,6 +303,157 @@ describe("request proof (WMP Core 4.4.8)", () => {
     expect(requestProofFromHeader("Bearer a.b.c")).toBeUndefined();
     expect(requestProofFromHeader("DPoP ")).toBeUndefined();
     expect(requestProofFromHeader(null)).toBeUndefined();
+  });
+});
+
+// The registry algorithms WebCrypto does not serve (WMP Core section 5.4a):
+// Ed448 backed by @noble/curves, the ML-DSA parameter sets by
+// @noble/post-quantum. Keys are RFC 8032 section 7.4's and RFC 9964 section
+// A.1's published ones; RFC 9881 appendix C's published ML-DSA-44 pair backs
+// the x5c round trip.
+describe("request proofs of the registry's Ed448 and ML-DSA keys", () => {
+  const ed448Vector = ED448_VECTORS[1];
+
+  it("round-trips an Ed448 proof named by kid, resolved from its OKP JWK", async () => {
+    const kid = "did:web:wallet.example.com#ed448-key-1";
+    const proof = await createRequestProof({
+      signer: ed448ProofSigner(hex(ed448Vector.sk)),
+      kid,
+      method: "POST",
+      url: RELAY,
+      sessionId: SID,
+      now,
+    });
+    expect(json(proof.split(".")[0]).alg).toBe("Ed448");
+    // RFC 8032 section 5.2.1: the signature is 114 bytes, carried whole.
+    expect(unb64url(proof.split(".")[2])).toHaveLength(114);
+    // A DID-Document resolver: the kid's publicKeyJwk is an OKP Ed448 key.
+    const jwk = { kty: "OKP", crv: "Ed448", x: b64url(hex(ed448Vector.pk)) };
+    const v = await verifyRequestProof(proof, expectPost, {
+      resolveKey: async (k) => (k === kid ? verificationKeyFromJwk(jwk) : undefined),
+      now,
+    });
+    expect(v.alg).toBe("Ed448");
+    expect(v.kid).toBe(kid);
+    expect(v.claims.sid).toBe(SID);
+    // The resolver returning the raw CryptoKey-less key form is the surface:
+    // no CryptoKey exists for Ed448 in this environment.
+    await expect(
+      verifyRequestProof(proof, expectPost, { resolveKey: async () => undefined, now }),
+    ).rejects.toThrow(/kid does not resolve/);
+  });
+
+  it("round-trips an ML-DSA-87 proof over x5c, its 4,627-byte signature carried whole", async () => {
+    const mldsa87 = ML_DSA_EXAMPLES.find((e) => e.alg === "ML-DSA-87")!;
+    const proof = await createRequestProof({
+      signer: mlDsaProofSigner("ML-DSA-87", unb64url(mldsa87.seed)),
+      x5c: [certAroundSpki(mlDsaSpki("ML-DSA-87", hex(mldsa87.pub)))],
+      method: "POST",
+      url: RELAY,
+      sessionId: SID,
+      now,
+    });
+    expect(json(proof.split(".")[0]).alg).toBe("ML-DSA-87");
+    expect(unb64url(proof.split(".")[2])).toHaveLength(4627);
+    const verifyChain = vi.fn();
+    const v = await verifyRequestProof(proof, expectPost, { verifyChain, now });
+    expect(v.alg).toBe("ML-DSA-87");
+    expect(v.claims.sid).toBe(SID);
+    expect(verifyChain).toHaveBeenCalledOnce();
+    expect(v.key.alg).toBe("ML-DSA-87");
+  });
+
+  it("round-trips an ML-DSA-44 proof named by kid", async () => {
+    const mldsa44 = ML_DSA_EXAMPLES.find((e) => e.alg === "ML-DSA-44")!;
+    const kid = mldsa44.kid;
+    const proof = await createRequestProof({
+      signer: mlDsaProofSigner("ML-DSA-44", unb64url(mldsa44.seed)),
+      kid,
+      method: "POST",
+      url: RELAY,
+      sessionId: SID,
+      now,
+    });
+    const v = await verifyRequestProof(proof, expectPost, {
+      resolveKey: async (k) =>
+        k === kid
+          ? verificationKeyFromJwk({ kty: "AKP", alg: "ML-DSA-44", pub: b64url(hex(mldsa44.pub)) })
+          : undefined,
+      now,
+    });
+    expect(v.alg).toBe("ML-DSA-44");
+    expect(v.kid).toBe(kid);
+  });
+
+  it.each([
+    // One key fits exactly one identifier (section 5.4a): the parameter set is
+    // named by the alg, and a relabelled header is refused.
+    ["an ML-DSA-44 proof relabelled ML-DSA-65", (h: any) => void (h.alg = "ML-DSA-65"), /does not fit algorithm ML-DSA-65/],
+    // The polymorphic EdDSA cannot name the curve that signed (RFC 9864):
+    // an Ed448 key is never answered as the legacy identifier.
+    ["an Ed448 proof relabelled EdDSA", (h: any) => void (h.alg = "EdDSA"), /does not fit algorithm EdDSA/],
+  ])("refuses %s", async (_name, edit, reason) => {
+    const mldsa44 = ML_DSA_EXAMPLES.find((e) => e.alg === "ML-DSA-44")!;
+    const ed448Sk = hex(ed448Vector.sk);
+    const kid = "did:web:wallet.example.com#key-1";
+    const isEd448 = _name.includes("Ed448");
+    const signer = isEd448 ? ed448ProofSigner(ed448Sk) : mlDsaProofSigner("ML-DSA-44", unb64url(mldsa44.seed));
+    const proof = await createRequestProof({ signer, kid, method: "POST", url: RELAY, sessionId: SID, now });
+    const resolveKey = async (k: string) =>
+      k === kid
+        ? isEd448
+          ? verificationKeyFromJwk({ kty: "OKP", crv: "Ed448", x: b64url(hex(ed448Vector.pk)) })
+          : verificationKeyFromJwk({ kty: "AKP", alg: "ML-DSA-44", pub: b64url(hex(mldsa44.pub)) })
+        : undefined;
+    const resigned = await resign(proof, signer, edit);
+    await expect(verifyRequestProof(resigned, expectPost, { resolveKey, now })).rejects.toThrow(reason);
+  });
+
+  it.each(["RS256", "ES256K", "PS256"])(
+    "fails closed on %s — registered in the registry, not implemented here (section 5.4a)",
+    async (alg) => {
+      const { make, signer } = await x5cFixture();
+      const proof = await make();
+      const relabelled: RequestProofSigner = { alg: alg as never, sign: signer.sign };
+      const edited = await resign(proof, relabelled, (hdr) => void (hdr.alg = alg));
+      await expect(verifyRequestProof(edited, expectPost, trustAll)).rejects.toThrow(/not accepted/);
+    },
+  );
+
+  it("round-trips an ML-DSA-44 proof over x5c with RFC 9881 appendix C's published pair", async () => {
+    const spki = new Uint8Array(
+      Buffer.from(RFC9881_SPKI_PEM.replace(/-----(BEGIN|END) PUBLIC KEY-----|\s+/g, ""), "base64"),
+    );
+    const proof = await createRequestProof({
+      signer: mlDsaProofSigner("ML-DSA-44", hex(RFC9881_SEED)),
+      x5c: [certAroundSpki(spki)],
+      method: "POST",
+      url: RELAY,
+      sessionId: SID,
+      now,
+    });
+    const v = await verifyRequestProof(proof, expectPost, { verifyChain: () => {}, now });
+    expect(v.alg).toBe("ML-DSA-44");
+    expect(unb64url(proof.split(".")[2])).toHaveLength(2420);
+  });
+
+  it("accepts Ed448 and the ML-DSA sets when the caller narrows the algorithms list to them", async () => {
+    const mldsa65 = ML_DSA_EXAMPLES.find((e) => e.alg === "ML-DSA-65")!;
+    const kid = "did:web:wallet.example.com#key-1";
+    const proof = await createRequestProof({
+      signer: mlDsaProofSigner("ML-DSA-65", unb64url(mldsa65.seed)),
+      kid,
+      method: "POST",
+      url: RELAY,
+      sessionId: SID,
+      now,
+    });
+    const v = await verifyRequestProof(proof, expectPost, {
+      resolveKey: async () => verificationKeyFromJwk({ kty: "AKP", alg: "ML-DSA-65", pub: b64url(hex(mldsa65.pub)) }),
+      algorithms: ["Ed448", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"],
+      now,
+    });
+    expect(v.alg).toBe("ML-DSA-65");
   });
 });
 

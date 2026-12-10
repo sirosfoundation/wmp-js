@@ -104,6 +104,22 @@ const transport = new HttpSseTransport(rpcUrl, eventsUrl, {
 
 `verifyRequestProof` checks a proof on the receiving side.
 
+#### Registry key forms (Core §5.4a)
+
+A proof's `alg` is drawn from the algorithm registry of WMP Core §5.4a. Keys are not tied to WebCrypto's `CryptoKey`: Ed448 is backed by `@noble/curves` and the ML-DSA parameter sets by `@noble/post-quantum`, so proofs and content signatures work in environments where WebCrypto has no Ed448 or ML-DSA:
+
+```typescript
+import { ed448ProofSigner, mlDsaProofSigner, verificationKeyFromJwk, jwkThumbprint } from "@sirosfoundation/wmp-js";
+
+const ed448 = ed448ProofSigner(ed448SecretKey);          // "Ed448" (RFC 9864's fully-specified name)
+const mldsa = mlDsaProofSigner("ML-DSA-87", seed);       // the RFC 9964 §4 seed; an ML-DSA-87 signature is 4,627 bytes
+
+// A kid resolver over a DID Document's publicKeyJwk — OKP for Ed448 (RFC 8037 §2),
+// AKP for ML-DSA (RFC 9964 §3) — and the RFC 7638 thumbprint that names the key:
+const key = await verificationKeyFromJwk(publicKeyJwk);
+const kid = await jwkThumbprint(publicKeyJwk);
+```
+
 ### QERDS sender profile
 
 `sendQerds()` runs a registered electronic delivery (WMP Evidence, eDelivery and MLS profiles) as one call: the session create, the recipient and KeyPackage resolves, the MLS group, the encrypted and signed deliver, and the evidence poll.

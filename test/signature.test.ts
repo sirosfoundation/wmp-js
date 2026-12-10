@@ -6,10 +6,13 @@ import {
   verifyContentSignature,
   ContentSignatureError,
 } from "../src/signature.js";
-import { webCryptoProofSigner, type RequestProofSigner } from "../src/proof.js";
-import { certFor, ecKey } from "./support/certs.js";
+import { ed448ProofSigner, mlDsaProofSigner, webCryptoProofSigner, type RequestProofSigner } from "../src/proof.js";
+import { verificationKeyFromJwk } from "../src/key.js";
+import { certAroundSpki, certFor, ecKey } from "./support/certs.js";
+import { ED448_VECTORS, ML_DSA_EXAMPLES, RFC9881_SEED, RFC9881_SPKI_PEM, b64url, hex, unb64url } from "./support/registry-vectors.js";
 
 const b64url = (b: Uint8Array) => Buffer.from(b).toString("base64url");
+const thirdSegment = (sig: string) => sig.split(".")[2];
 const header = (sig: string) => JSON.parse(Buffer.from(sig.split(".")[0], "base64url").toString("utf8"));
 
 async function fixture(curve = "P-256") {
@@ -223,5 +226,54 @@ describe("content signature (WMP Core 5.4)", () => {
     await expect(
       verifyContentSignature(GO_SIGNATURE, { ...VECTOR_CONTENT, ciphertext: "AAECAwU" }, { verifyChain }),
     ).rejects.toThrow(/signature/);
+  });
+
+  // The registry algorithms WebCrypto does not serve (WMP Core section 5.4a),
+  // on the content-signature surface: RFC 8032 section 7.4's Ed448 key over a
+  // kid, and RFC 9881 appendix C's published ML-DSA-44 pair over an x5c chain
+  // (its SPKI as the leaf).
+  it("round-trips an Ed448 signature named by kid", async () => {
+    const kid = "did:web:alice.example.com#ed448-key-1";
+    const sig = await signContent(content, { signer: ed448ProofSigner(hex(ED448_VECTORS[1].sk)), kid });
+    expect(header(sig)).toEqual({ alg: "Ed448", b64: false, crit: ["b64"], kid });
+    expect(Buffer.from(thirdSegment(sig), "base64url")).toHaveLength(114);
+    const v = await verifyContentSignature(sig, content, {
+      resolveKey: async (k) =>
+        k === kid ? verificationKeyFromJwk({ kty: "OKP", crv: "Ed448", x: b64url(hex(ED448_VECTORS[1].pk)) }) : undefined,
+    });
+    expect(v.alg).toBe("Ed448");
+  });
+
+  it("round-trips an ML-DSA-44 signature over x5c, RFC 9881 appendix C's published pair as the leaf", async () => {
+    const spki = new Uint8Array(
+      Buffer.from(RFC9881_SPKI_PEM.replace(/-----(BEGIN|END) PUBLIC KEY-----|\s+/g, ""), "base64"),
+    );
+    const sig = await signContent(content, {
+      signer: mlDsaProofSigner("ML-DSA-44", hex(RFC9881_SEED)),
+      x5c: [certAroundSpki(spki)],
+    });
+    expect(header(sig).alg).toBe("ML-DSA-44");
+    // RFC 9964 section 5 Table 1: an ML-DSA-44 signature is 2,420 bytes.
+    expect(Buffer.from(thirdSegment(sig), "base64url")).toHaveLength(2420);
+    const v = await verifyContentSignature(sig, content, { verifyChain: () => {} });
+    expect(v.alg).toBe("ML-DSA-44");
+    expect(v.chain).toHaveLength(1);
+  });
+
+  it("refuses a signature whose header relabels the algorithm of the key that must verify it", async () => {
+    const mldsa44 = ML_DSA_EXAMPLES.find((e) => e.alg === "ML-DSA-44")!;
+    const kid = "did:web:alice.example.com#ml-dsa-44";
+    const sig = await signContent(content, { signer: mlDsaProofSigner("ML-DSA-44", unb64url(mldsa44.seed)), kid });
+    const h: Record<string, unknown> = { ...header(sig), alg: "ML-DSA-65" };
+    const head = b64url(new TextEncoder().encode(JSON.stringify(h)));
+    const input = new TextEncoder().encode(`${head}.${canonicalize(content)}`);
+    // Re-sign under the same ML-DSA-44 key: only the header rule can refuse.
+    const resigned = await mlDsaProofSigner("ML-DSA-44", unb64url(mldsa44.seed)).sign(input);
+    await expect(
+      verifyContentSignature(`${head}..${b64url(resigned)}`, content, {
+        resolveKey: async (k) =>
+          k === kid ? verificationKeyFromJwk({ kty: "AKP", alg: "ML-DSA-44", pub: b64url(hex(mldsa44.pub)) }) : undefined,
+      }),
+    ).rejects.toThrow(/does not fit algorithm ML-DSA-65/);
   });
 });

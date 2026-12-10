@@ -6,7 +6,7 @@
 import type { Capabilities } from "./types.js";
 import { extractDomain } from "./discovery.js";
 import { ContentSignatureError, verifyContentSignature } from "./signature.js";
-import type { RequestProofAlgorithm } from "./proof.js";
+import type { RequestProofAlgorithm, VerificationKey } from "./proof.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -222,17 +222,19 @@ export function isInvitationExpired(inv: Invitation): boolean {
 export interface VerifyInvitationOptions {
   /**
    * Returns the public key of a §2.3 kid
-   * (`<sender-identifier>#<key-fragment>`). A kid naming another sender
+   * (`<sender-identifier>#<key-fragment>`): a WebCrypto `CryptoKey` or a
+   * `VerificationKey` — an Ed448 or ML-DSA key WebCrypto does not serve, or
+   * the result of `verificationKeyFromJwk`. A kid naming another sender
    * never reaches the resolver: §2.3 requires the kid to name the
    * invitation's own sender, and the mismatch refuses as unresolvable.
    */
-  resolveKey?: (kid: string) => CryptoKey | undefined | Promise<CryptoKey | undefined>;
+  resolveKey?: (kid: string) => (CryptoKey | VerificationKey) | undefined | Promise<(CryptoKey | VerificationKey) | undefined>;
   /**
    * Validates an `x5c` chain (DER, leaf first) against the trust
    * anchors and throws when it does not hold.
    */
   verifyChain?: (chain: Uint8Array[]) => void | Promise<void>;
-  /** Accepted algorithms. Default: ES256, ES384, ES512, EdDSA. */
+  /** Accepted algorithms. Default: every registry algorithm this library implements (WMP Core section 5.4a). */
   algorithms?: RequestProofAlgorithm[];
 }
 
