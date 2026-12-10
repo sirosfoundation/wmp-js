@@ -71,7 +71,27 @@ import { EventSource } from "eventsource";
 const transport = new HttpSseTransport(rpcUrl, eventsUrl, { EventSource });
 ```
 
-A browser's native `EventSource` sends no Authorization header; a deployment that authenticates the stream by header needs the same polyfill there.
+A browser's native `EventSource` sends no Authorization header; a deployment that authenticates the stream by header needs the same polyfill there. A deployment that issues **stream tickets** needs no polyfill: see [Browser event streams](#browser-event-streams-the-stream-ticket).
+
+### Browser event streams (the stream ticket)
+
+A browser's `EventSource` cannot set an `Authorization` header, so WMP's HTTPS binding authenticates the event stream with a **stream ticket** (WMP Transport §4.3.1): a single-use ticket of at most 60 s, minted by an authenticated `POST {eventsUrl}/ticket` that names the session in `Wmp-Session-Id` and carries the stream cursor in its body, redeemed by the `GET /wmp/events?session_id=…&ticket=…` that opens the stream. The ticket is the stream's credential — no header, no long-lived query token — and it is bound to one session, one principal and the cursor it was issued for.
+
+`HttpSseTransport` speaks that flow when `streamTicket` is set:
+
+```typescript
+// A browser page: the POST is a fetch (it carries the Authorization header),
+// the stream is the page's native EventSource (the ticket is its credential).
+const transport = new HttpSseTransport(rpcUrl, eventsUrl, {
+  authorization: "Bearer <token>",
+  streamTicket: true,
+});
+
+await peer.createSession({ sender: "did:web:me.example.com", security: { mode: "tls" }, ttl: 3600 });
+transport.connectSSE();
+```
+
+The transport never invents a cursor (a client has one only because the server sent it an event ID): the first ticket request carries none, later ones carry the recorded cursor, which the server validates on the POST. An `EventSource` that reconnected by itself would reuse a spent ticket and fail without telling the page why, so the transport closes it on any error and opens a new one with a new ticket and the current cursor. A `410` from the ticket request means events were lost: the transport discards the cursor, opens a cursorless stream and emits `gap`, and the `Peer` resumes the session (or reports it lost when the resume fails). A ticket is bound to one session, so `connectSSE()` before the session exists opens the stream once one is bound.
 
 ## API
 
@@ -88,7 +108,7 @@ interface Transport {
 
 Built-in transports:
 - `WebSocketTransport(url, opts?)` — full-duplex WebSocket
-- `HttpSseTransport(rpcUrl, eventsUrl, opts?)` — HTTP POST for requests, SSE for server-initiated messages. `connectSSE()` opens the stream; `setAuthorization()` replaces the Authorization value.
+- `HttpSseTransport(rpcUrl, eventsUrl, opts?)` — HTTP POST for requests, SSE for server-initiated messages. `connectSSE()` opens the stream; `setAuthorization()` replaces the Authorization value; `streamTicket: true` authenticates the stream with a WMP stream ticket instead of a header (browsers).
 - `StdioTransport`, `UnixSocketTransport` — from `@sirosfoundation/wmp-js/node`
 
 #### Per-request proof

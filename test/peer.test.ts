@@ -19,6 +19,7 @@ import {
 } from "../src/types.js";
 import { EventReasonCode } from "../src/evidence.js";
 import { responderAuthPayload } from "../src/challenge.js";
+import { classifyDeliverError, unsupportedError } from "../src/errors.js";
 
 // ---------------------------------------------------------------------------
 // Mock transport — in-memory, synchronous
@@ -552,5 +553,147 @@ describe("Peer", () => {
     expect(transport.sent).toHaveLength(1);
     const resp = transport.sent[0] as { error: { code: number } };
     expect(resp.error.code).toBe(ErrorCode.MethodNotFound);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The deliver errors of Core Section 5.1 (spec #29): -31005 for a session
+// that did not negotiate messaging, -31008 for one that did and has no
+// recipient — and the client-side classifier that tells them apart.
+// ---------------------------------------------------------------------------
+
+describe("Peer: wmp.message.deliver refusals (Core 5.1, spec #29)", () => {
+  const settle = () => new Promise((r) => setTimeout(r, 10));
+  const deliver = (session: string) =>
+    createRequest(Method.MessageDeliver, {
+      wmp: { version: "0.1", session_id: session, sender: "x509:san:dns:alice.example.com" },
+      to: ["x509:san:dns:bob.example.com"],
+      content_type: "text/plain",
+      body: "Hello",
+    }) as Message;
+
+  /** A responder that serves the given session with the given capabilities. */
+  async function orchestrator(sessionId: string, capabilities: Record<string, unknown>, handler: Handler = {}) {
+    const t = new MockTransport();
+    new Peer(t, {
+      handler: {
+        ...handler,
+        onSessionCreate: async () => ({
+          wmp: { version: "", session_id: sessionId },
+          capabilities,
+          security: { mode: "tls" },
+        }),
+      },
+    });
+    t.receive(createRequest(Method.SessionCreate, { wmp: { version: "0.1" }, security: { mode: "tls" } }) as Message);
+    await settle();
+    return t;
+  }
+
+  it("a session that did not negotiate messaging is -31005 with data {unsupported: messaging}, not -31008", async () => {
+    const t = await orchestrator("ses-orch001", { flows: true, sign: true });
+    t.receive(deliver("ses-orch001"));
+    await settle();
+    const resp = t.sent.at(-1) as unknown as { error: { code: number; message: string; data?: unknown } };
+    expect(resp.error).toEqual({
+      code: -31005,
+      message: "Capability not supported",
+      data: { unsupported: "messaging" },
+    });
+  });
+
+  it("a session that negotiated messaging and has no recipient is -31008", async () => {
+    const t = await orchestrator("ses-orch002", { flows: true, messaging: { max_size: 65536 } });
+    t.receive(deliver("ses-orch002"));
+    await settle();
+    const resp = t.sent.at(-1) as unknown as { error: { code: number; message: string } };
+    expect(resp.error).toEqual({ code: -31008, message: "Participant not found" });
+  });
+
+  it("a session that negotiated messaging delivers to the handler; one that did not never does", async () => {
+    const onMessageDeliver = vi.fn();
+    const t = await orchestrator("ses-yes", { messaging: true }, { onMessageDeliver });
+    t.receive(deliver("ses-yes"));
+    await settle();
+    expect(onMessageDeliver).toHaveBeenCalledTimes(1);
+    expect((t.sent.at(-1) as { error?: unknown }).error).toBeUndefined();
+
+    const refused = vi.fn();
+    const t2 = await orchestrator("ses-no", { flows: true }, { onMessageDeliver: refused });
+    t2.receive(deliver("ses-no"));
+    await settle();
+    expect(refused).not.toHaveBeenCalled();
+    expect((t2.sent.at(-1) as { error?: unknown }).error).toBeDefined();
+  });
+
+  it("a deliver notification is never answered, whatever the session negotiated", async () => {
+    for (const capabilities of [{ flows: true }, { messaging: true }]) {
+      const onMessageDeliver = vi.fn();
+      const t = await orchestrator("ses-n", capabilities, { onMessageDeliver });
+      const before = t.sent.length;
+      t.receive(createNotification(Method.MessageDeliver, {
+        wmp: { version: "0.1", session_id: "ses-n" },
+        to: ["x509:san:dns:bob.example.com"],
+        content_type: "text/plain",
+        body: "Hello",
+      }) as Message);
+      await settle();
+      expect(t.sent).toHaveLength(before); // a notification gets no response
+      expect(onMessageDeliver).toHaveBeenCalledTimes(1); // and is still delivered
+    }
+  });
+
+  it("fails closed: a deliver request naming a session whose grant this peer cannot name is -31005", async () => {
+    const t = await orchestrator("ses-a", { messaging: true });
+    t.receive(deliver("ses-someone-elses")); // not the session this peer serves
+    await settle();
+    const resp = t.sent.at(-1) as unknown as { error: { code: number; data?: unknown } };
+    expect(resp.error.code).toBe(-31005);
+    expect(resp.error.data).toEqual({ unsupported: "messaging" });
+  });
+
+  it("a peer that serves no session stays peer-to-peer: the handler gets the message as before", async () => {
+    const t = new MockTransport();
+    const onMessageDeliver = vi.fn();
+    new Peer(t, { handler: { onMessageDeliver } });
+    t.receive(deliver("ses-1"));
+    await settle();
+    expect(onMessageDeliver).toHaveBeenCalledTimes(1);
+    expect((t.sent[0] as { error?: unknown }).error).toBeUndefined(); // delivered, no refusal
+
+    // Without a handler the empty answer stands, as it always was (an
+    // unhandled deliver was never "method not found").
+    const t2 = new MockTransport();
+    new Peer(t2, {});
+    t2.receive(deliver("ses-1"));
+    await settle();
+    expect(t2.sent[0]).toEqual({ jsonrpc: "2.0", id: (t2.sent[0] as { id: string }).id, result: undefined });
+  });
+});
+
+describe("classifyDeliverError: the client recognizes the deliver errors (Core 5.1, spec #29)", () => {
+  it("separates -31005 {unsupported: messaging} from -31008, and reports everything else as-is", () => {
+    expect(classifyDeliverError({ code: -31005, message: "Capability not supported", data: { unsupported: "messaging" } })).toEqual({
+      kind: "messaging_not_supported",
+    });
+    expect(classifyDeliverError({ code: -31008, message: "Participant not found" })).toEqual({ kind: "no_recipient" });
+    // A -31005 that names another capability, and any other code, are "other".
+    expect(classifyDeliverError({ code: -31005, message: "Capability not supported", data: { unsupported: "mcp" } })).toEqual({
+      kind: "other",
+      code: -31005,
+      message: "Capability not supported",
+    });
+    expect(classifyDeliverError({ code: -31002, message: "Not authorized" })).toEqual({
+      kind: "other",
+      code: -31002,
+      message: "Not authorized",
+    });
+    // No error: the message was accepted.
+    expect(classifyDeliverError(undefined)).toBeUndefined();
+  });
+
+  it("classifies the error a WMPError carries", () => {
+    const err = unsupportedError("messaging");
+    expect(classifyDeliverError(err)).toEqual({ kind: "messaging_not_supported" });
   });
 });

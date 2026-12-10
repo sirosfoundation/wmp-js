@@ -6,6 +6,13 @@
  * winning, 410 on a gap, redacted retained copies, heartbeat comments on a
  * simulated clock, and the re-send of flow state on wmp.session.resume.
  *
+ * It also serves the event-stream ticket endpoint of Transport Section 4.3.1
+ * (as go-wmp's events_ticket.go does): an authenticated POST
+ * /wmp/events/ticket that names the session in Wmp-Session-Id and validates
+ * the optional {"last_event_id": ...} body there (410 on a gap), minting a
+ * single-use ticket of at most 60 s bound to one session, one principal and
+ * the cursor it was issued for, redeemed by the GET that opens the stream.
+ *
  * It exists because go-wmp's secured server is not released yet; it is the
  * "server side" of the vector runner and of the HttpSseTransport tests.
  */
@@ -38,6 +45,14 @@ interface Sess {
   terminal: Map<string, string>; // flow_id -> retained terminal notification
 }
 
+/** One issued stream ticket (transport 4.3.1): single-use, at most 60 s, bound to session, principal and cursor. */
+interface Ticket {
+  session: string;
+  principal: string;
+  cursor?: string;
+  expires: number;
+}
+
 export interface StubOptions {
   eventBuffer: number;
   principals: Record<string, string>; // name -> Authorization header value
@@ -48,10 +63,13 @@ const HEARTBEAT_SECONDS = 30;
 export class SseStub {
   private server: Server;
   private sessions = new Map<string, Sess>();
+  private tickets = new Map<string, Ticket>();
   /** JSON-RPC messages the stub received by POST (other than create/resume). */
   received: unknown[] = [];
   /** Every GET of the event stream: cursor sources as sent. */
   gets: { header?: string; query: Record<string, string> }[] = [];
+  /** Every ticket mint request (POST /wmp/events/ticket): what it named and carried. */
+  ticketPosts: { session: string; principal: string; lastEventId?: string; body: string }[] = [];
   url = "";
 
   constructor(private opts: StubOptions) {
@@ -126,6 +144,11 @@ export class SseStub {
     for (const id of this.sessions.keys()) this.dropConnections(id);
   }
 
+  /** Ages every issued ticket past its expiry (transport 4.3.1: at most 60 s). */
+  expireTickets(): void {
+    for (const t of this.tickets.values()) t.expires = 0;
+  }
+
   // -- internals -----------------------------------------------------------
 
   private push(s: Sess, retained: string, live: string): void {
@@ -154,13 +177,69 @@ export class SseStub {
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", this.url);
     const who = this.principal(req);
+    // A GET that presents a stream ticket is authenticated by it (transport
+    // 4.3.1): a browser EventSource sends no Authorization header.
+    if (req.method === "GET" && url.pathname === "/wmp/events" && url.searchParams.get("ticket") !== null) {
+      return this.events(req, res, url, who);
+    }
     if (who === undefined) {
       res.writeHead(401, { "Content-Type": "application/json" }).end('{"error":"unauthorized"}');
       return;
     }
+    if (req.method === "POST" && url.pathname === "/wmp/events/ticket") return this.ticket(req, res, who);
     if (req.method === "POST" && url.pathname === "/wmp") return this.post(req, res, who);
     if (req.method === "GET" && url.pathname === "/wmp/events") return this.events(req, res, url, who);
     res.writeHead(404).end();
+  }
+
+  /**
+   * POST /wmp/events/ticket — the mint of transport 4.3.1, mirroring go-wmp's
+   * issueTicket: authenticated (the fetch CAN set headers), the session named
+   * in Wmp-Session-Id, the optional {"last_event_id": "<cursor>"} body
+   * validated here (a gap is this POST's 410). The answer is
+   * {"ticket": ..., "expires_in": 60}.
+   */
+  private async ticket(req: IncomingMessage, res: ServerResponse, who: string): Promise<void> {
+    const sid = req.headers["wmp-session-id"];
+    let lastEventId: unknown;
+    const body = await readBody(req);
+    if (body.trim() !== "") {
+      try {
+        lastEventId = (JSON.parse(body) as { last_event_id?: unknown }).last_event_id;
+      } catch {
+        lastEventId = undefined;
+      }
+    }
+    // Every mint attempt is recorded, refused ones included.
+    this.ticketPosts.push({
+      session: typeof sid === "string" ? sid : "",
+      principal: who,
+      lastEventId: typeof lastEventId === "string" ? lastEventId : undefined,
+      body,
+    });
+    const s = typeof sid === "string" ? this.sessions.get(sid) : undefined;
+    if (typeof sid !== "string" || !s || s.owner !== who) {
+      // Unknown, someone else's and misnamed sessions answer alike (transport 4.3.1).
+      res.writeHead(404, { "Content-Type": "application/json" }).end(
+        JSON.stringify({ jsonrpc: "2.0", error: { code: -31000, message: "Session not found" } }),
+      );
+      return;
+    }
+    let cursor: string | undefined;
+    if (typeof lastEventId === "string" && lastEventId !== "") {
+      // The cursor is validated here: one the server never issued (or evicted)
+      // is a gap, answered 410 where the page can observe it (transport 4.3.1).
+      const seq = s.issued.get(lastEventId);
+      if (seq === undefined || seq < s.watermark) {
+        res.writeHead(410).end();
+        return;
+      }
+      cursor = lastEventId;
+    }
+    // Single-use, at most 60 s, at least 128 bits, bound to session, principal and cursor.
+    const value = randomBytes(16).toString("base64url");
+    this.tickets.set(value, { session: sid, principal: who, cursor, expires: Date.now() + 60_000 });
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ticket: value, expires_in: 60 }));
   }
 
   private async post(req: IncomingMessage, res: ServerResponse, who: string): Promise<void> {
@@ -227,17 +306,35 @@ export class SseStub {
     res.writeHead(202).end();
   }
 
-  private events(req: IncomingMessage, res: ServerResponse, url: URL, who: string): void {
+  private events(req: IncomingMessage, res: ServerResponse, url: URL, who: string | undefined): void {
     const sid = url.searchParams.get("session_id") ?? "";
     const s = this.sessions.get(sid);
-    if (!s || s.owner !== who) {
+    const presented = url.searchParams.get("ticket");
+    // A session that does not exist and one owned by someone else answer alike
+    // (transport 4.3.1); a ticket GET is judged by the ticket's binding instead.
+    if (!s || (presented === null && (who === undefined || s.owner !== who))) {
       res.writeHead(404, { "Content-Type": "application/json" }).end('{"error":"session not found"}');
       return;
     }
     const query = Object.fromEntries(url.searchParams);
     const header = req.headers["last-event-id"];
     this.gets.push({ header: typeof header === "string" ? header : undefined, query });
-    const cursor = typeof header === "string" && header !== "" ? header : url.searchParams.get("last_event_id") || undefined;
+    // A stream ticket is the GET's credential (transport 4.3.1): redeemed once,
+    // refused with 401 when spent, expired, or bound to another session or
+    // principal, and the stream replays from the cursor the ticket was issued
+    // for (its binding, not the query's).
+    let cursor: string | undefined;
+    if (presented !== null) {
+      const rec = this.tickets.get(presented);
+      this.tickets.delete(presented); // single-use: redeemed or not, it is spent
+      if (!rec || rec.session !== sid || rec.principal !== s.owner || Date.now() > rec.expires) {
+        res.writeHead(401, { "Content-Type": "application/json" }).end('{"error":"unauthorized"}');
+        return;
+      }
+      cursor = rec.cursor;
+    } else {
+      cursor = typeof header === "string" && header !== "" ? header : url.searchParams.get("last_event_id") || undefined;
+    }
 
     let replay: BufferedEvent[] = [];
     if (cursor !== undefined) {

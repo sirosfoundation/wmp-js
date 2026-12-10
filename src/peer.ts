@@ -167,6 +167,8 @@ interface RequestTicket {
   seq: number | undefined;
   gen: number;
   rev: number;
+  /** The message is a notification: whatever dispatch throws, nothing is answered. */
+  notification: boolean;
 }
 
 export class Peer implements PeerContext {
@@ -928,6 +930,7 @@ export class Peer implements PeerContext {
       seq: req.method === Method.SessionCreate ? ++this.sessionSeq : undefined,
       gen: this.lifecycle,
       rev: this.capRev,
+      notification: isNotification(req),
     };
     const dispatch = async () => {
       if (this.authorize) {
@@ -978,7 +981,7 @@ export class Peer implements PeerContext {
     method: string,
     params: unknown,
     after?: AfterResponse,
-    ticket: RequestTicket = { seq: undefined, gen: this.lifecycle, rev: this.capRev },
+    ticket: RequestTicket = { seq: undefined, gen: this.lifecycle, rev: this.capRev, notification: false },
   ): Promise<unknown> {
     // A repeat of a terminal message already processed (or refused): ignored.
     // Only checked here; a flow is marked once its message passed validation.
@@ -1128,11 +1131,33 @@ export class Peer implements PeerContext {
         break;
 
       // Messages
-      case Method.MessageDeliver:
+      case Method.MessageDeliver: {
+        // WMP Core Section 5.1 (spec #29): a responder that only orchestrates
+        // flows for its client, with no other participant in the session to
+        // deliver to, MUST NOT hand a deliver request to its flow engine and
+        // does not acknowledge it. It answers -31005 with data
+        // {"unsupported": "messaging"} when the session did not negotiate
+        // messaging (Sections 3.8.1 and 10.3 — fail closed: a session this
+        // peer cannot name a negotiated grant for counts as none), and -31008
+        // when the session negotiated messaging and this peer has no recipient
+        // for the message (no onMessageDeliver handler). Only a peer that
+        // serves a session is judged this way; a session-less peer stays
+        // peer-to-peer. A deliver NOTIFICATION is never answered (Core 5.1):
+        // it is delivered to the handler when there is one, and dropped when
+        // there is not.
+        if (!ticket.notification && this.negotiated !== undefined) {
+          if (!this.hasNegotiated("messaging", p?.wmp?.session_id)) {
+            throw unsupportedError("messaging");
+          }
+          if (!this.handler.onMessageDeliver) {
+            throw new WMPError(ErrorCode.ParticipantNotFound, "Participant not found");
+          }
+        }
         if (this.handler.onMessageDeliver) {
           this.handler.onMessageDeliver(p);
         }
         return undefined;
+      }
 
       case Method.MessageAck:
         if (this.handler.onMessageAck) {

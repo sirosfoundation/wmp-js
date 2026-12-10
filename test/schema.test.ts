@@ -116,3 +116,40 @@ describe("schema validation", () => {
     expect(errors).toBeNull();
   });
 });
+
+// ---------------------------------------------------------------------------
+// match-result.json (wmp-openid4x 3.3.2/3.3.3, spec #30): the closed set of a
+// match flow's result backs validateMatchResult. The CALLER selects the
+// schema by the flow type it recorded for the flow_id, never by the result's
+// members. Mirrors go-wmp TestValidateMatchResultSchema case for case.
+// ---------------------------------------------------------------------------
+
+describe("validateMatchResult (match-result.json, spec #30)", () => {
+  const validator = createValidator(SCHEMA_DIR);
+  const ok: unknown[] = [
+    { satisfiable: true },
+    { satisfiable: true, satisfiable_query_ids: ["q1", "q2"] },
+    { satisfiable: false, code: "no_match" },
+  ];
+  const bad: unknown[] = [
+    {}, // a match result cannot omit satisfiable — the check is never decided by the members
+    { satisfiable: "yes" }, // not a boolean
+    { satisfiable: true, code: "no_match" }, // code exactly when satisfiable is false...
+    { satisfiable: false }, // ...and never without it
+    { satisfiable: true, credentials: [] }, // nothing but the closed set can ride along
+    { satisfiable: true, text: "hi" },
+    { satisfiable: true, satisfiable_query_ids: ["q1", "q1"] },
+  ];
+
+  it("accepts every conforming result", () => {
+    for (const result of ok) {
+      expect(validator.validateMatchResult(result), JSON.stringify(result)).toBeNull();
+    }
+  });
+
+  it("refuses every non-conforming one", () => {
+    for (const result of bad) {
+      expect(validator.validateMatchResult(result), JSON.stringify(result)).not.toBeNull();
+    }
+  });
+});

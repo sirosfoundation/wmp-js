@@ -197,6 +197,31 @@ export interface HttpSseTransportOptions {
   lastEventId?: string;
   /** How many processed event IDs to remember for replay dedupe. Default: 4096. */
   dedupeWindow?: number;
+  /**
+   * Authenticate the event stream with a **stream ticket** (wmp-transport
+   * §4.3.1) instead of a header. Each connection first does an authenticated
+   * `POST {eventsUrl}/ticket` — this transport's `authorization` or
+   * `requestProof` on it, the session in `Wmp-Session-Id`, the cursor in the
+   * body's `last_event_id` when there is one (validated there: a gap is that
+   * POST's `410`, which the page can observe) — and then opens the
+   * EventSource with the single-use ticket in the query. Nothing but the
+   * session, the ticket and the cursor goes in the GET's query: no
+   * Authorization header and no per-connection proof fetch, because a
+   * browser's EventSource can send neither.
+   *
+   * An EventSource that reconnected by itself would reuse a spent ticket and
+   * fail without telling the page why (a browser exposes neither the status
+   * nor the body), so on any error this transport closes it and opens a new
+   * one with a new ticket and the current cursor. A `410` from the ticket
+   * request discards the cursor and opens a cursorless stream, and the
+   * `gap` event fires once it is open (the Peer then resumes the session).
+   *
+   * For browsers, whose native EventSource cannot set an Authorization
+   * header; a ticket is bound to one session, so the stream opens when one
+   * is bound. Default: false — the stream is authenticated by the header
+   * (through an EventSource that accepts one) or the per-connection proof.
+   */
+  streamTicket?: boolean;
   /** Custom fetch implementation (default: global fetch). */
   fetch?: typeof globalThis.fetch;
   /** Custom EventSource constructor (for polyfills that support headers). */
@@ -225,6 +250,12 @@ export class HttpSseTransport extends Emitter implements Transport {
   private pendingGap = false;
   /** The event stream was open when the session ended: reopen it for the next session once bound. */
   private reopenOnBind = false;
+  /** Stream tickets instead of header authentication (wmp-transport §4.3.1). */
+  private streamTicket = false;
+  /** Identifies the ticketed-open sequence in flight: a newer one (or a close) abandons it. */
+  private streamGen = 0;
+  /** Consecutive ticketed streams that errored without ever opening (a hot reconnect loop guard). */
+  private ticketFailures = 0;
 
   constructor(
     rpcUrl: string,
@@ -240,6 +271,7 @@ export class HttpSseTransport extends Emitter implements Transport {
     this.EventSourceCtor = opts?.EventSource ?? globalThis.EventSource;
     this.cursor = opts?.lastEventId || undefined;
     this.dedupeWindow = opts?.dedupeWindow ?? 4096;
+    this.streamTicket = opts?.streamTicket ?? false;
   }
 
   /**
@@ -273,6 +305,7 @@ export class HttpSseTransport extends Emitter implements Transport {
       // opened before the first binding) is closed and reopened for the new session.
       if (this.eventSource !== null) {
         reopen = true;
+        this.streamGen++; // a ticketed open still minting for the old session is dead
         this.eventSource.close();
         this.eventSource = null;
       }
@@ -304,6 +337,7 @@ export class HttpSseTransport extends Emitter implements Transport {
     this.cursor = undefined;
     this.seenIds.clear();
     this.pendingGap = false;
+    this.streamGen++; // a ticketed open still minting for the old session is dead
     this.eventSource?.close();
     this.eventSource = null;
   }
@@ -312,6 +346,9 @@ export class HttpSseTransport extends Emitter implements Transport {
    * Connect the SSE stream. Call this after constructing the transport.
    * Separated from the constructor so callers can register listeners first.
    * Resumes from the transport's own cursor unless `lastEventId` is given.
+   * With `streamTicket` the connection is asynchronous (the ticket is minted
+   * first); the "open" event fires once the stream itself is open, and a
+   * session that is not yet bound opens the stream once it is.
    */
   connectSSE(lastEventId?: string): void {
     if (lastEventId !== undefined) this.cursor = lastEventId || undefined;
@@ -342,11 +379,14 @@ export class HttpSseTransport extends Emitter implements Transport {
     return `DPoP ${await this.requestProof!(req)}`;
   }
 
-  private streamUrl(cursor?: string): string {
-    // session_id (required for tenant routing) and the cursor. The cursor goes
-    // as last_event_id (Transport Section 4.3.3) and, for servers that predate
-    // that name, as lastEventId. Only the query string is touched: a relative
-    // URL ("events", "/x", "//host/x") must resolve exactly as it was supplied.
+  private streamUrl(cursor?: string, ticket?: string): string {
+    // session_id (required for tenant routing), the stream ticket when one was
+    // minted (Transport Section 4.3.1), and the cursor. The cursor goes as
+    // last_event_id (Transport Section 4.3.3) and, for servers that predate
+    // that name, as lastEventId — a server that issues stream tickets MUST take
+    // the last_event_id form (Section 4.3.3), so the legacy name is not sent
+    // beside a ticket. Only the query string is touched: a relative URL
+    // ("events", "/x", "//host/x") must resolve exactly as it was supplied.
     const hashAt = this.eventsUrl.indexOf("#");
     const hash = hashAt < 0 ? "" : this.eventsUrl.slice(hashAt);
     const noHash = hashAt < 0 ? this.eventsUrl : this.eventsUrl.slice(0, hashAt);
@@ -354,6 +394,7 @@ export class HttpSseTransport extends Emitter implements Transport {
     const base = qAt < 0 ? noHash : noHash.slice(0, qAt);
     const params = new URLSearchParams(qAt < 0 ? "" : noHash.slice(qAt + 1));
     if (this.sessionId) params.set("session_id", this.sessionId);
+    if (ticket) params.set("ticket", ticket);
     // The cursor names are reserved: whatever the supplied URL carried, only the
     // current cursor (none after a 410) goes out, or the recovery request would
     // draw the same 410 again.
@@ -361,13 +402,155 @@ export class HttpSseTransport extends Emitter implements Transport {
     params.delete("lastEventId");
     if (cursor) {
       params.set("last_event_id", cursor);
-      params.set("lastEventId", cursor);
+      if (!ticket) params.set("lastEventId", cursor);
     }
     const query = params.toString();
     return base + (query ? `?${query}` : "") + hash;
   }
 
+  /** The ticket mint endpoint of Transport Section 4.3.1: {eventsUrl}/ticket. */
+  private ticketUrl(): string {
+    const hashAt = this.eventsUrl.indexOf("#");
+    const noHash = hashAt < 0 ? this.eventsUrl : this.eventsUrl.slice(0, hashAt);
+    const qAt = noHash.indexOf("?");
+    return `${qAt < 0 ? noHash : noHash.slice(0, qAt)}/ticket`;
+  }
+
+  /**
+   * Mints one stream ticket (Transport Section 4.3.1): an authenticated POST
+   * that names the session in `Wmp-Session-Id` and carries the cursor, when
+   * there is one, as the optional body {"last_event_id": "<cursor>"}. The
+   * cursor is validated on this request (the page can observe its status),
+   * so a gap is this POST's 410 — returned as "gap". Returns the ticket, or
+   * undefined when the mint failed (the stream stays closed; a caller retries
+   * with reconnectSSE()).
+   *
+   * A client has a cursor only because the server sent it an event ID
+   * (Transport Section 4.3.3): none is invented here, and no `last_event_id`
+   * goes out without one.
+   */
+  private async mintTicket(cursor: string | undefined, session: string): Promise<string | "gap" | undefined> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "Wmp-Session-Id": session,
+    };
+    if (this.authorization) headers["Authorization"] = this.authorization;
+    if (this.requestProof) {
+      // Core Section 4.4.8: the mint names a session, so its request carries a proof.
+      headers["Authorization"] = await this.proofAuthorization("POST", this.ticketUrl(), session);
+    }
+    const body = cursor === undefined ? undefined : JSON.stringify({ last_event_id: cursor });
+    try {
+      const resp = await this.fetchFn(this.ticketUrl(), { method: "POST", headers, body });
+      if (resp.status === 410) return "gap";
+      if (!resp.ok) return undefined;
+      const grant = JSON.parse(await resp.text()) as { ticket?: unknown };
+      return typeof grant.ticket === "string" && grant.ticket !== "" ? grant.ticket : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private openStream(cursor: string | undefined): void {
+    if (this.streamTicket) {
+      void this.openTicketedStream(cursor);
+      return;
+    }
+    this.openHeaderStream(cursor);
+  }
+
+  /**
+   * The stream-ticket connection sequence of Transport Section 4.3.1: mint a
+   * ticket with the authenticated POST (the cursor travels in the body and is
+   * validated there), then open the EventSource with the ticket in the query.
+   * A gap (the mint's 410) discards the cursor and opens a cursorless stream
+   * instead (Transport Section 4.3.4); "gap" fires when that stream is open,
+   * and the Peer then resumes the session. A stream is wanted but no session
+   * is bound: the ticket is minted once one is (setSessionId).
+   */
+  private async openTicketedStream(cursor: string | undefined): Promise<void> {
+    this.eventSource?.close();
+    this.eventSource = null;
+    this.streamGen++;
+    const gen = this.streamGen;
+    const session = this.sessionId;
+    if (session === undefined) {
+      // A ticket is bound to one session (Transport Section 4.3.1): without
+      // one there is nothing to mint it for, and the events are per-session.
+      this.reopenOnBind = true;
+      return;
+    }
+    let effectiveCursor = cursor;
+    let ticket = await this.mintTicket(effectiveCursor, session);
+    if (this.closed || gen !== this.streamGen) return;
+    if (ticket === "gap") {
+      // Transport Section 4.3.4: never reconnect with that cursor again —
+      // discard it, open a stream with no cursor so the resume's re-sent
+      // notifications have a connection to arrive on, and let the Peer know.
+      this.cursor = undefined;
+      this.pendingGap = true;
+      effectiveCursor = undefined;
+      ticket = await this.mintTicket(undefined, session);
+      if (this.closed || gen !== this.streamGen) return;
+      if (ticket === "gap" || ticket === undefined) {
+        this.emit("error", new Error("stream ticket request failed"));
+        return;
+      }
+    } else if (ticket === undefined) {
+      this.emit("error", new Error("stream ticket request failed"));
+      return;
+    }
+    this.openTicketedEventSource(ticket, effectiveCursor, session, gen);
+  }
+
+  /**
+   * Opens the EventSource a minted ticket redeems (Transport Section 4.3.1).
+   * No Authorization header and no per-connection proof fetch go on it: the
+   * ticket is the stream's credential, and a browser's EventSource can send
+   * neither — which is why the ticket exists. An EventSource that reconnected
+   * by itself would reuse the spent (single-use) ticket and fail without
+   * telling the page why, so any error closes it and a new ticket and a new
+   * EventSource are opened with the current cursor; three consecutive streams
+   * that never opened give up with an "error" (reconnectSSE() tries again).
+   */
+  private openTicketedEventSource(ticket: string, cursor: string | undefined, session: string, gen: number): void {
+    if (typeof this.EventSourceCtor !== "function") {
+      throw new Error(
+        "HttpSseTransport: no EventSource is available; pass one as opts.EventSource (Node has no global EventSource)",
+      );
+    }
+    const es = new this.EventSourceCtor(this.streamUrl(cursor, ticket), undefined);
+    this.eventSource = es;
+
+    es.onopen = () => {
+      if (this.eventSource !== es) return;
+      this.ticketFailures = 0;
+      this.emit("open");
+      if (this.pendingGap) {
+        this.pendingGap = false;
+        this.emit("gap");
+      }
+    };
+    es.onerror = () => {
+      if (this.closed || this.eventSource !== es || gen !== this.streamGen) return;
+      // Never let it reconnect by itself (a spent ticket would fail every
+      // retry): this transport owns the reconnection.
+      es.close();
+      this.eventSource = null;
+      if (++this.ticketFailures >= 3) {
+        this.emit("error", new Error("SSE connection error"));
+        return;
+      }
+      void this.openTicketedStream(this.cursor);
+    };
+
+    // WMP events use the "wmp" event type per the spec.
+    es.addEventListener("wmp", (ev) => this.onSseEvent(ev as MessageEvent, es, session));
+    // Also handle default "message" events for compatibility.
+    es.onmessage = (ev) => this.onSseEvent(ev, es, session);
+  }
+
+  private openHeaderStream(cursor: string | undefined): void {
     this.eventSource?.close();
     this.eventSource = null;
 
@@ -553,6 +736,7 @@ export class HttpSseTransport extends Emitter implements Transport {
 
   close(): void {
     this.closed = true;
+    this.streamGen++; // a ticketed open still minting is dead
     this.eventSource?.close();
     this.eventSource = null;
     this.emit("close");

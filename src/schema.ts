@@ -53,6 +53,21 @@ export interface Validator {
   /** Validate a WMP metadata object. Returns null if valid. */
   validateMetadata(metadata: unknown): ValidationError[] | null;
 
+  /**
+   * Validates the `result` member of a `wmp.flow.complete` for a flow of type
+   * `match` against the closed three-member set of match-result.json
+   * (wmp-openid4x 3.3.2/3.3.3, spec #30): nothing but `satisfiable`,
+   * `satisfiable_query_ids` and `code`, and `code` exactly when `satisfiable`
+   * is false.
+   *
+   * The caller selects this schema by the flow type it recorded for the
+   * flow_id when the flow started, never by members of the result: a match
+   * result that omits `satisfiable` is refused here, and a completion result
+   * of another flow type is none of this schema's business
+   * (flow-complete.json instead). Mirrors go-wmp Validator.ValidateMatchResult.
+   */
+  validateMatchResult(result: unknown): ValidationError[] | null;
+
   /** List methods that have request schemas. */
   methodSchemas(): string[];
 }
@@ -134,6 +149,12 @@ export function createValidator(schemaDir: string, strict = false): Validator {
 
     validateMetadata(metadata: unknown): ValidationError[] | null {
       return validate("wmp-metadata.json", metadata);
+    },
+
+    validateMatchResult(result: unknown): ValidationError[] | null {
+      // match-result.json (wmp-openid4x 3.3.2/3.3.3, spec #30): selected by the
+      // flow type recorded for the flow id, never by members of the result.
+      return validate("methods/match-result.json", result);
     },
 
     methodSchemas(): string[] {
